@@ -1,0 +1,7 @@
+# 后续使用 Wrangler 重新部署时，将此段合并到 wrangler.toml。
+# 必须替换为真实 D1 database_id。
+[[d1_databases]]
+binding = "DB"
+database_name = "personal-database"
+database_id = "REPLACE_WITH_REAL_D1_DATABASE_ID"
+migrations_dir = "migrations"

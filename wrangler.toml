@@ -1,0 +1,21 @@
+name = "personal-database-worker"
+main = "src/index.ts"
+compatibility_date = "2026-12-04"
+compatibility_flags = ["nodejs_compat"]
+
+[assets]
+directory = "./public"
+binding = "ASSETS"
+run_worker_first = ["/api/*"]
+
+[triggers]
+crons = ["*/15 * * * *"]
+
+[vars]
+APP_NAME = "Personal Database"
+SESSION_TTL_SECONDS = "43200"
+MAX_BACKUP_BYTES = "41943040"
+
+# 初次部署故意不配置 D1。部署成功后，在 Cloudflare 控制台为 Worker 添加 D1 绑定：
+# Variable name = DB；Database = personal-database。
+# 如需后续使用 Wrangler 部署，请将 wrangler.with-d1.toml.example 中的 D1 配置合并进本文件。
