@@ -39,3 +39,12 @@
 - Worker 服务端通过 D1 binding 自动执行内置 migrations 0001–0006。
 - 自动验证迁移记录及业务表；非空/部分初始化数据库会被安全拦截。
 - 不再要求用户复制 SQL 到 Cloudflare D1 Console。
+
+
+## v1.0.6
+- 修复首次管理员初始化 `INVALID_SETUP`：移除手工初始化令牌和三个必填 Worker Secrets。
+- 首次管理员创建 API 要求 Cloudflare Access 注入的 `Cf-Access-Jwt-Assertion`，并检查同源 Origin。
+- 自动生成独立的 SESSION/APP 运行密钥并保存到 D1；保留可选 Worker Secrets 覆盖兼容能力。
+- 两套管理员用户名至少 3 位、密码至少 6 位，登录与设置凭据必须彼此不同。
+- 创建管理员后自动签发登录 Cookie，直接进入程序；网盘 API 配置留到系统设置。
+- 更新首次安装 UI、Access 配置教程、密钥安全边界和迁移备份说明。

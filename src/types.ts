@@ -4,9 +4,10 @@ export interface Env {
   APP_NAME?: string;
   SESSION_TTL_SECONDS?: string;
   MAX_BACKUP_BYTES?: string;
-  BOOTSTRAP_TOKEN: string;
-  SESSION_SECRET: string;
-  APP_SECRET: string;
+  // Optional legacy overrides; fresh installs generate independent runtime keys in D1.
+  BOOTSTRAP_TOKEN?: string;
+  SESSION_SECRET?: string;
+  APP_SECRET?: string;
   TURNSTILE_SECRET?: string;
   TURNSTILE_SITE_KEY?: string;
 }
