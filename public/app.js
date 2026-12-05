@@ -7,14 +7,15 @@ const app = $('#app');
 let username = '';
 let vaultPass = localStorage.getItem('pdb_vault_pass') || '';
 let vaultKey = null;
-let settingsToken = '';
+let settingsToken = sessionStorage.getItem('pdb_settings_token') || '';
 let drives = [];
 let folders = [];
 let files = [];
 let articles = [];
 let currentTab = 'home';
 let selectedArticle = null;
-let settingsUnlocked = false;
+let settingsUnlocked = !!settingsToken;
+let settingsUsername = '';
 let siteName = 'Personal Database';
 
 // Utility functions
@@ -43,6 +44,64 @@ const toast = (m, duration = 3500) => {
   setTimeout(() => e.remove(), duration);
 };
 
+async function promptSettingsUnlock(reason = '此操作需要验证管理员设置密码以进行安全授权') {
+  return new Promise((resolve) => {
+    let closed = false;
+    const defaultUn = settingsUsername || 'settings-admin';
+    const formHtml = `
+      <div style="margin-top:8px">
+        <p class="muted" style="margin-bottom:12px">${esc(reason)}</p>
+        <div class="field">
+          <label>设置管理员用户名</label>
+          <input id="prompt-sun" autocomplete="username" value="${esc(defaultUn)}">
+        </div>
+        <div class="field">
+          <label>设置管理员密码</label>
+          <input id="prompt-spw" type="password" autocomplete="current-password" placeholder="请输入管理员设置二次密码">
+        </div>
+        <div id="prompt-unlock-err" class="notice bad hidden" style="margin-top:8px"></div>
+      </div>
+    `;
+
+    const m = modal('管理员设置二次解锁', formHtml, [
+      {
+        label: '验证并继续',
+        cls: '',
+        fn: async () => {
+          const un = m.querySelector('#prompt-sun')?.value?.trim();
+          const pw = m.querySelector('#prompt-spw')?.value;
+          const errEl = m.querySelector('#prompt-unlock-err');
+          if (!un || !pw) {
+            if (errEl) { errEl.textContent = '请输入用户名和密码'; errEl.classList.remove('hidden'); }
+            return;
+          }
+          try {
+            const r = await post('/api/settings/unlock', { username: un, password: pw }, { silentToast: true });
+            settingsToken = r.token;
+            settingsUnlocked = true;
+            try { sessionStorage.setItem('pdb_settings_token', r.token); } catch {}
+            toast('管理员设置已解锁 (有效期 10 分钟)');
+            closed = true;
+            m.remove();
+            resolve(true);
+          } catch (e) {
+            if (errEl) { errEl.textContent = e.message || '解锁失败'; errEl.classList.remove('hidden'); }
+          }
+        }
+      }
+    ]);
+
+    const closeBtn = m.querySelector('[data-close]');
+    if (closeBtn) {
+      const orig = closeBtn.onclick;
+      closeBtn.onclick = (e) => {
+        if (!closed) { closed = true; resolve(false); }
+        if (orig) orig.call(closeBtn, e);
+      };
+    }
+  });
+}
+
 async function api(path, opt = {}) {
   const h = new Headers(opt.headers || {});
   if (opt.body && !(opt.body instanceof FormData) && !h.has('content-type')) {
@@ -59,6 +118,12 @@ async function api(path, opt = {}) {
     throw Error(`服务器返回非 JSON（${r.status}）`);
   }
   if (!r.ok) {
+    if (d.error === 'SETTINGS_UNLOCK_REQUIRED' && !opt._isRetry) {
+      const unlocked = await promptSettingsUnlock(d.message || '该操作需要先解锁管理员设置密码');
+      if (unlocked) {
+        return api(path, { ...opt, _isRetry: true });
+      }
+    }
     const e = Error(d.message || d.error || `HTTP ${r.status}`);
     e.data = d;
     e.status = r.status;
@@ -101,7 +166,7 @@ const un64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
 async function deriveKey(pass) {
   const mat = await crypto.subtle.importKey('raw', new TextEncoder().encode(pass), 'PBKDF2', false, ['deriveKey']);
   return crypto.subtle.deriveKey(
-    { name: 'PBKDF2', salt: new TextEncoder().encode('PDB-CLIENT-VAULT-V1'), iterations: 310000, hash: 'SHA-256' },
+    { name: 'PBKDF2', salt: new TextEncoder().encode('PDB-CLIENT-VAULT-V1'), iterations:310000, hash: 'SHA-256' },
     mat,
     { name: 'AES-GCM', length: 256 },
     false,
@@ -620,6 +685,12 @@ async function session() {
     return;
   }
   username = s.username;
+  if (s.settings_username) {
+    settingsUsername = s.settings_username;
+  }
+  if (s.settings_unlocked) {
+    settingsUnlocked = true;
+  }
   await afterLogin();
 }
 
@@ -722,6 +793,9 @@ function render() {
   const logoutBtn = $('#logout');
   if (logoutBtn) {
     logoutBtn.onclick = async () => {
+      settingsToken = '';
+      settingsUnlocked = false;
+      try { sessionStorage.removeItem('pdb_settings_token'); } catch {}
       await post('/api/logout', {});
       authView(false);
     };
@@ -1042,6 +1116,7 @@ function drivesView() {
           <div class="muted small">服务端 API 探针由 Worker 执行；客户端连接由当前浏览器直接测试。</div>
         </div>
         <div class="actions">
+          <button id="adddrivebtn">＋ 添加/配置网盘</button>
           <button id="checkdrives">立即检测健康状态</button>
           <button class="secondary" id="triggersyncbtn">触发主备同步</button>
         </div>
@@ -1140,6 +1215,7 @@ function panelManagementCard() {
 
 function settingsView() {
   if (!settingsUnlocked) {
+    const defaultUn = settingsUsername || 'settings-admin';
     return `<section class="grid">
       <div class="card span-12">
         <h2>管理员身份验证 (二次解锁)</h2>
@@ -1147,7 +1223,7 @@ function settingsView() {
         <div class="split">
           <div class="field">
             <label>管理员设置账户</label>
-            <input id="settings-un" autocomplete="username" placeholder="settings-admin">
+            <input id="settings-un" autocomplete="username" value="${esc(defaultUn)}" placeholder="settings-admin">
           </div>
           <div class="field">
             <label>管理员设置密码</label>
@@ -1184,8 +1260,8 @@ function settingsView() {
         </select>
       </div>
       <div class="field">
-        <label>域名列表（每行一个完整 URL，例如 https://drive.example.com/api.php）</label>
-        <textarea id="ddomains"></textarea>
+        <label>域名列表（每行一个完整 URL，例如 https://drive.example.com/public/api.php 或 https://drive.example.com/api.php）</label>
+        <textarea id="ddomains" placeholder="https://your-domain.com/public/api.php&#10;https://backup-domain.com/public/api.php"></textarea>
       </div>
       <div id="drivetypehint" class="notice">数据盘：需要普通 API 密钥和同步密钥；用于文件上传、下载及向备用盘导出。</div>
       <div class="field">
@@ -1445,6 +1521,15 @@ async function bindView() {
   }
 
   if (currentTab === 'drives') {
+    const addDrive = $('#adddrivebtn');
+    if (addDrive) addDrive.onclick = () => {
+      currentTab = 'settings';
+      render();
+      setTimeout(() => {
+        const did = $('#did');
+        if (did) did.focus();
+      }, 50);
+    };
     const cd = $('#checkdrives');
     if (cd) cd.onclick = () => healthCheck();
     const ts = $('#triggersyncbtn');
@@ -1733,6 +1818,7 @@ async function unlockSettings() {
     const r = await post('/api/settings/unlock', { username: un, password: pw });
     settingsToken = r.token;
     settingsUnlocked = true;
+    try { sessionStorage.setItem('pdb_settings_token', r.token); } catch {}
     toast('管理员身份验证成功，设置已解锁 10 分钟');
     render();
   } catch (e) {
@@ -2544,7 +2630,7 @@ function authView(setup = false) {
           <label>设置专用密码（至少 6 位，不同于登录密码）</label>
           <input id="spw" type="password" autocomplete="new-password" minlength="6">
         </div>
-        <button id="setup" style="width:100%">创建账户并完成初始化</button>
+        <button id="setup" style="width:100%">创建账户并进入系统</button>
       ` : `
         <h2>管理员登录</h2>
         <p>个人分布式数据库安全访问通道。</p>
@@ -2628,7 +2714,7 @@ function installerView(status) {
     title = '第 2 步：一键初始化数据库';
     intro = 'D1 绑定成功，点击下方按钮自动创建全部数据表与默认配置。';
     steps = `${done('Worker 运行正常', true)}${done('D1 数据库已绑定', true)}${done('自动执行 0001–0006 迁移', false)}
-      <button id="autoinstall" style="width:100%;margin-top:12px">一键初始化数据库</button>
+      <button id="autoinstall" style="width:100%;margin-top:12px">一键安装数据库</button>
       <button id="forceinstall" class="danger" style="width:100%;margin-top:8px">强制初始化（保留现有数据）</button>
       <div id="installprogress" class="small muted" style="margin-top:10px"></div>`;
   } else if (stage === 'install_blocked') {
@@ -2670,7 +2756,7 @@ function installerView(status) {
     const progress = $('#installprogress');
     if (progress) progress.textContent = '正在由 Worker 执行 SQL 事务…';
     try {
-      await post('/api/installation/install', { force });
+      await post('/api/installation/install', { force, missing_columns:status.missing_columns });
       toast('数据库初始化完成');
       await session();
     } catch (e) {
