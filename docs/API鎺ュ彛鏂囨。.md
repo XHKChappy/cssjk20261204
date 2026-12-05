@@ -5,7 +5,7 @@
 | 路径 | 方法 | 权限 | 说明 |
 |---|---|---|---|
 | `/api/installation/status` | GET | 公开 | 检查 D1 绑定、迁移、Secrets 和首次初始化状态 |
-| `/api/installation/install` | POST | 公开、仅可识别的项目库可执行 | Worker 服务端自动执行内置 D1 迁移；允许恢复本项目部分初始化状态；未知表/不兼容结构时拒绝，已安装时幂等返回 |
+| `/api/installation/install` | POST | 公开、需同源请求 | Worker 服务端自动执行内置 D1 迁移；允许恢复本项目部分初始化状态；默认模式按预检执行；`force:true` 跳过预检拦截并尝试迁移（不删除未知表），已安装时幂等返回 |
 | `/api/health` | GET | 公开 | Worker 进程健康 |
 | `/api/setup` | POST | 一次性初始化 | `bootstrap_token, username, password, settings_username, settings_password` |
 | `/api/login` | POST | 公开 | 登录并设置 HttpOnly Cookie；同一 IP 哈希 15 分钟最多 10 次失败尝试 |
@@ -58,3 +58,6 @@ Worker 直接使用配套 PHP 网盘文档定义的动作：`health`、`upload`�
 ## 加密格式
 
 文件 blob：`PDB1` 4 字节头 + 12 字节 AES-GCM IV + AES-GCM ciphertext/tag。私密索引口令由浏览器 PBKDF2-SHA256 派生 AES-256-GCM Key。D1 中仅保存 `v1.<base64(iv)>.<base64(ciphertext)>` 元数据密文。Worker 不具备该口令。
+
+
+`POST /api/installation/install` 可选请求体 `{ "force": true }`。强制模式跳过未知表/不兼容字段的预检阻断并尝试执行迁移，不会删除非项目表；数据库真实结构冲突仍会导致安装失败。

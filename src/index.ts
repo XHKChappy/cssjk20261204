@@ -56,7 +56,9 @@ const REQUIRED_COLUMNS:Record<string,string[]>={
  login_attempts:['id','ip_hash','attempted_at','success'],
  id_registry:['object_id','object_type','created_at']
 };
-const INSTALLER_TABLES=['d1_migrations','_pdb_install_lock',...REQUIRED_TABLES];
+// Cloudflare runtime may create this internal table; it is not owned by this application.
+const CLOUDFLARE_SYSTEM_TABLES=['_cf_KV'];
+const INSTALLER_TABLES=['d1_migrations','_pdb_install_lock',...CLOUDFLARE_SYSTEM_TABLES,...REQUIRED_TABLES];
 async function tableNames(env:Env){const t=await env.DB.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").all<any>();return new Set<string>((t.results||[]).map((x:any)=>String(x.name)));}
 async function tableColumns(env:Env,table:string){const r=await env.DB.prepare(`PRAGMA table_info(${table})`).all<any>();return new Set<string>((r.results||[]).map((x:any)=>String(x.name)));}
 async function inspectInstallation(env:Env){
@@ -118,24 +120,26 @@ async function api(req:Request,env:Env):Promise<Response>{
  if(path==='/api/installation/status'&&method==='GET'){
   const state=await inspectInstallation(env);const secrets={bootstrap:!!env.BOOTSTRAP_TOKEN,session:!!env.SESSION_SECRET,app:!!env.APP_SECRET};
   const stage=!state.db_bound?'bind_database':state.migrations_applied?(!(secrets.bootstrap&&secrets.session&&secrets.app)?'configure_secrets':state.initialized?'login':'create_admin'):(state.installable?'apply_migrations':'install_blocked');
-  return json({ok:true,service:'personal-database-worker',version:'1.0.4',...state,secrets_ready:secrets.bootstrap&&secrets.session&&secrets.app,secrets,stage});
+  return json({ok:true,service:'personal-database-worker',version:'1.0.5',...state,secrets_ready:secrets.bootstrap&&secrets.session&&secrets.app,secrets,stage});
  }
  if(path==='/api/installation/install'&&method==='POST'){
   if(!env.DB)return err('DATABASE_NOT_BOUND',503,'请先绑定 D1 数据库。');
   const origin=req.headers.get('origin');if(origin&&origin!==url.origin)return err('INSTALL_ORIGIN_FORBIDDEN',403,'安装请求必须来自当前 Worker 网站。');
+  const body=await req.json().catch(()=>({})) as any;
+  const force=body?.force===true;
   const state=await inspectInstallation(env);
   if(state.migrations_applied)return json({ok:true,already_installed:true,message:'数据库结构已经安装，无需重复执行。'});
-  if(!state.installable)return err('DATABASE_SCHEMA_CONFLICT',409,'数据库存在无法识别的表或迁移结构，安装器为保护数据已停止。',);
+  if(!force&&!state.installable)return err('DATABASE_SCHEMA_CONFLICT',409,'数据库存在无法识别的表或迁移结构。可使用强制安装进行非破坏性尝试；安装器不会删除其他表。');
   try{
    const verified=await applyInitialSchema(env);
-   return json({ok:true,already_installed:false,migrations:REQUIRED_MIGRATIONS,message:'数据库结构已逐项创建并验证成功。',verification:{tables:REQUIRED_TABLES.length,migrations:REQUIRED_MIGRATIONS.length,missing_tables:verified.missing_tables||[],missing_columns:verified.missing_columns||[]}});
+   return json({ok:true,already_installed:false,migrations:REQUIRED_MIGRATIONS,message:force?'强制安装已执行，数据库结构验证成功。':'数据库结构已逐项创建并验证成功。',forced:force,verification:{tables:REQUIRED_TABLES.length,migrations:REQUIRED_MIGRATIONS.length,missing_tables:verified.missing_tables||[],missing_columns:verified.missing_columns||[]}});
   }catch(e){
    console.error('D1_AUTO_INSTALL_FAILED',e);
    const after=await inspectInstallation(env).catch(()=>null);
    return json({ok:false,error:'D1_AUTO_INSTALL_FAILED',message:String(e).includes('INSTALL_ALREADY_RUNNING')?'已有安装任务正在运行，请等待后重新检测。':'数据库初始化未全部完成；已保留成功步骤，修复原因后可安全重试。',detail:String(e),state:after},500);
   }
  }
- if(path==='/api/health')return json({ok:true,service:'personal-database-worker',version:'1.0.4',time:now(),database_bound:!!env.DB});
+ if(path==='/api/health')return json({ok:true,service:'personal-database-worker',version:'1.0.5',time:now(),database_bound:!!env.DB});
  if(!env.DB)return err('DATABASE_NOT_BOUND',503,'D1 尚未绑定。请按照安装向导绑定 D1 数据库后刷新页面。');
  if(path==='/api/setup'&&method==='POST'){
   const b=await req.json().catch(()=>null);if(!b||!b.bootstrap_token||!b.username||!b.password||!b.settings_password)return err('INVALID_SETUP',400);

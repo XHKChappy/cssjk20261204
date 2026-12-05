@@ -1,4 +1,4 @@
-# Personal Database · Cloudflare Worker v1.0.4
+# Personal Database · Cloudflare Worker v1.0.5
 
 Cloudflare Workers + D1 的个人分布式数据库控制中心。实际文件 blob 不存入 Worker 或 D1，而由独立 PHP 网盘 API v1 保存。该工程与配套 `Personal-Database-PHP-Drive-Full-v1.0.0` 的 `docs/API接口文档.md` 对接。
 
@@ -40,3 +40,8 @@ Cloudflare Workers + D1 的个人分布式数据库控制中心。实际文件 b
 - `APP_SECRET`、`SESSION_SECRET`、`BOOTSTRAP_TOKEN` 必须使用随机长密钥，绝不可提交到 GitHub。
 - 浏览器私密索引口令一旦遗失，标签、摘要、文章正文等密文无法恢复。建议使用密码管理器备份。
 - PHP 网盘的普通 API 密钥与同步密钥应不同；不要将密钥写入 URL。
+
+
+### v1.0.5 安装器说明
+
+Cloudflare 系统表 `_cf_KV` 会被识别并保留。若数据库预检仍发现其他未知表或结构问题，安装页提供「强制安装」按钮：它只跳过预检拦截并尝试执行迁移，不会清空或删除未知表；同名表结构确实冲突时仍会返回失败详情。

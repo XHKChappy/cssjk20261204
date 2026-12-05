@@ -52,3 +52,9 @@ print('PASS: PHP API v1 actions are referenced')
 print('PASS: upload confirmation, encrypted blob, and empty-snapshot guards')
 print('PASS: deployment-first installer and optional D1 binding')
 print('PASS: resumable, idempotent migration runner and installation lock')
+
+assert "const CLOUDFLARE_SYSTEM_TABLES=['_cf_KV']" in source
+assert 'body?.force===true' in source
+assert 'if(!force&&!state.installable)' in source
+assert 'id="forceinstall"' in ui
+print('PASS: Cloudflare system table allowlist and force-install UI/API')

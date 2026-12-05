@@ -59,10 +59,13 @@ x.execute("INSERT INTO app_settings(key,value,updated_at) VALUES('custom_keep','
 x.execute("INSERT INTO folders(folder_code,name,description,created_at,updated_at) VALUES('KEEP1','keep','','now','now')")
 x.execute("INSERT INTO files(file_id,prefix,folder_code,extension,created_at,metadata_cipher) VALUES('B202612050000KEEP10123456789ABCD','B','KEEP1','txt','now','cipher')")
 x.execute('CREATE TABLE customer_data(id INTEGER PRIMARY KEY, value TEXT)')
+x.execute('CREATE TABLE _cf_KV(key TEXT PRIMARY KEY, value BLOB)')
+x.execute("INSERT INTO _cf_KV(key,value) VALUES('cloudflare-system-row',X'0102')")
 apply(x); verify(x)
 assert x.execute("SELECT value FROM app_settings WHERE key='custom_keep'").fetchone()[0]=='yes'
 assert x.execute('SELECT COUNT(*) FROM files').fetchone()[0]==1
 assert x.execute("SELECT name FROM sqlite_master WHERE name='customer_data'").fetchone()
+assert x.execute("SELECT value FROM _cf_KV WHERE key='cloudflare-system-row'").fetchone()[0] == b'\x01\x02'
 # The install lock permits one active installer and can be acquired after expiry.
 x.execute('CREATE TABLE IF NOT EXISTS _pdb_install_lock(lock_key TEXT PRIMARY KEY, token TEXT NOT NULL, expires_at INTEGER NOT NULL)')
 x.execute("INSERT INTO _pdb_install_lock VALUES('initial-install','first',50)")
@@ -72,5 +75,5 @@ r=x.execute("INSERT INTO _pdb_install_lock VALUES('initial-install','second',120
 assert r.rowcount==1
 print(f'PASS: fresh install and repeat install ({len(statements)} SQL statements)')
 print(f'PASS: recovery after every possible SQL statement interruption ({len(statements)-1} interruption points)')
-print('PASS: existing records and unrelated tables are preserved during recovery')
+print('PASS: existing records, unrelated tables, and Cloudflare _cf_KV rows are preserved during recovery')
 print('PASS: installer lock rejects a concurrent run')
