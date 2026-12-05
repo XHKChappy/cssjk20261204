@@ -61,3 +61,17 @@
 - 保留同源 Origin 校验；使用 `app_users.id=1` 主键约束并发首次注册，确保最多一个请求创建成功。
 - 首次管理员创建后，注册接口自动关闭，后续请求返回 `ALREADY_INITIALIZED`。
 - 更新安装向导、API 文档、部署教程和验证脚本，明确公开注册的抢先注册风险。
+
+## v1.0.9
+
+- Reorganized the admin navigation around Overview, Drive Overview, Search, Settings, Logs, and dynamically generated category/board tabs.
+- Added per-board file/article views and moved article creation/editing into a dedicated full-page editor.
+- Replaced the editable JSON ID-prefix mapping with individual labeled fields; the application still stores the structured mapping internally.
+- Added site-name setting and made drive type selection explain the role of each drive before saving.
+- Added consistent click-in-progress feedback and mutation-success feedback.
+- Kept Worker PBKDF2 at the Cloudflare-compatible 100,000 iteration limit (the 310,000 browser vault KDF is separate).
+- Renamed the documentation files to correctly decoded UTF-8 Chinese filenames.
+
+### Not yet implemented in v1.0.9
+
+- Apple Passkey / WebAuthn registration and authentication are not implemented. The existing login remains password-based; do not treat the UI redesign as delivery of passkey authentication. A correct implementation requires credential storage, challenge lifecycle, RP/origin configuration, and server-side attestation/assertion signature verification.
