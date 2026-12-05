@@ -1,4 +1,4 @@
-# Personal Database · Cloudflare Worker v1.0.3
+# Personal Database · Cloudflare Worker v1.0.4
 
 Cloudflare Workers + D1 的个人分布式数据库控制中心。实际文件 blob 不存入 Worker 或 D1，而由独立 PHP 网盘 API v1 保存。该工程与配套 `Personal-Database-PHP-Drive-Full-v1.0.0` 的 `docs/API接口文档.md` 对接。
 
@@ -18,16 +18,11 @@ Cloudflare Workers + D1 的个人分布式数据库控制中心。实际文件 b
 - ZIP 导入：导入 D1 表并尝试把 blob 恢复到同 ID 数据盘；恢复结果逐文件报告。
 - Cron：默认每 5 天完整备份、每 60 分钟同步备用盘，可在系统设置修改。
 
-## 一键安装与初始化（已全面优化）
+## 部署后安装向导（新增）
 
-1. **部署 Worker**：直接部署 Worker 到 Cloudflare Workers。
-2. **绑定 D1 数据库**：在 Cloudflare Dashboard Worker 的「设置 → 绑定（Bindings）」中添加 D1 绑定，变量名称填 `DB`。
-3. **一键完成安装**：
-   - 访问 Worker 网址，系统自动检测 D1 绑定。
-   - 直接输入管理员用户名和密码，点击「一键安装并初始化」。
-   - 程序将全自动幂等创建/升级所有数据表和索引，自动生成加密密钥，完成账户初始化并自动登录。
-   - 无需手动配置 `BOOTSTRAP_TOKEN`、`SESSION_SECRET`、`APP_SECRET`（若 Worker 环境变量未配置，系统会自动生成并安全保存在 D1 中；若环境变量已配置则优先使用）。
-   - 即使 D1 数据库已存在部分表格或曾中断安装，系统也会自动检测表结构并安全修复，不会再报错 `install_blocked`。
+初次部署时 `wrangler.toml` 不包含 D1 绑定，允许先将 Worker 和静态界面成功部署。访问 Worker 后会自动检测安装状态：先由账户所有者在 Cloudflare Dashboard 绑定 D1（变量名 `DB`），随后直接在网页点击「一键安装数据库」。Worker 通过 D1 binding 的 `exec()` 自动执行内置 0001–0006 迁移，创建 12 张业务表、索引、默认设置及迁移记录；不需要复制 SQL、不需要打开 D1 Console，也不需要运行 Wrangler 迁移命令。安装器识别本项目表结构，不依据 D1 存储占用量判断空库。对于本项目上次中断留下的部分表，会逐条恢复迁移；遇到未知表或无法安全补齐的字段则停止并展示诊断。之后再配置三个 Secrets 并创建管理员。
+
+详见 [`docs/安装部署教程.md`](docs/安装部署教程.md)。`docs/D1_INITIAL_SETUP.sql` 仅保留作人工故障恢复参考，不属于正常安装流程。
 
 ## 重要限制与真实验证边界
 

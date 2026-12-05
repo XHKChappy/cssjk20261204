@@ -5,7 +5,7 @@
 | 路径 | 方法 | 权限 | 说明 |
 |---|---|---|---|
 | `/api/installation/status` | GET | 公开 | 检查 D1 绑定、迁移、Secrets 和首次初始化状态 |
-| `/api/installation/install` | POST | 公开、仅空库可执行 | Worker 服务端自动执行内置 D1 迁移；拒绝非空/部分初始化数据库，已安装时幂等返回 |
+| `/api/installation/install` | POST | 公开、仅可识别的项目库可执行 | Worker 服务端自动执行内置 D1 迁移；允许恢复本项目部分初始化状态；未知表/不兼容结构时拒绝，已安装时幂等返回 |
 | `/api/health` | GET | 公开 | Worker 进程健康 |
 | `/api/setup` | POST | 一次性初始化 | `bootstrap_token, username, password, settings_username, settings_password` |
 | `/api/login` | POST | 公开 | 登录并设置 HttpOnly Cookie；同一 IP 哈希 15 分钟最多 10 次失败尝试 |
