@@ -19,7 +19,7 @@ async function requireSession(req:Request,env:Env){const s=await userSession(req
 async function requireSettings(req:Request,env:Env){const t=req.headers.get('x-settings-token')||'';const secret=await runtimeSecret(env,'session');const s=await verifySession(t,secret) as (Session&{purpose?:string})|null;return !!s&&s.purpose==='settings'&&s.exp>Date.now()/1000;}
 async function getSetting(env:Env,key:string,def=''){const r=await env.DB.prepare('SELECT value FROM app_settings WHERE key=?').bind(key).first<{value:string}>();return r?.value??def;}
 async function setSetting(env:Env,key:string,value:string){await env.DB.prepare('INSERT INTO app_settings(key,value,updated_at) VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at').bind(key,value,now()).run();}
-// Existing deployments may keep these as Worker Secrets. Fresh installs generate independent keys and persist them in D1.
+
 async function runtimeSecret(env:Env,kind:'session'|'app'):Promise<string>{const envValue=kind==='session'?env.SESSION_SECRET:env.APP_SECRET;if(envValue)return envValue;const key=kind==='session'?'_runtime_session_secret':'_runtime_app_secret';let row=await env.DB.prepare('SELECT value FROM app_settings WHERE key=?').bind(key).first<{value:string}>();if(row?.value)return row.value;const generated=randomToken(48);await env.DB.prepare('INSERT OR IGNORE INTO app_settings(key,value,updated_at) VALUES(?,?,?)').bind(key,generated,now()).run();row=await env.DB.prepare('SELECT value FROM app_settings WHERE key=?').bind(key).first<{value:string}>();if(!row?.value)throw new Error(`RUNTIME_SECRET_INIT_FAILED:${kind}`);return row.value;}
 async function driveRows(env:Env,type?:DriveType){const q=type?env.DB.prepare('SELECT * FROM drives WHERE enabled=1 AND drive_type=? ORDER BY priority ASC'):env.DB.prepare('SELECT * FROM drives WHERE enabled=1 ORDER BY priority ASC');const r=type?await q.bind(type).all<DriveRow>():await q.all<DriveRow>();return r.results||[];}
 async function driveSecrets(env:Env,d:DriveRow){const secret=await runtimeSecret(env,'app');return {api:await decryptSecret(d.api_secret_enc,secret),sync:await decryptSecret(d.sync_secret_enc,secret)};}
@@ -27,6 +27,7 @@ function apiUrl(base:string,action:string,extra:Record<string,string>={}){const 
 async function callDrive(env:Env,d:DriveRow,action:string,opts:RequestInit={},sync=false,query:Record<string,string>={}){const secrets=await driveSecrets(env,d);const domains=parseJson<string[]>(d.domains_json,[]);let last:unknown=null;for(const base of domains){try{const h=new Headers(opts.headers);h.set('X-Drive-Secret',sync?secrets.sync:secrets.api);const res=await fetch(apiUrl(base,action,query),{...opts,headers:h,signal:AbortSignal.timeout(action==='health'?12000:120000)});if(res.ok||res.status===409){return {response:res,domain:base};}last=new Error(`HTTP ${res.status} ${base}`);}catch(e){last=e;}}throw last||new Error('NO_DRIVE_DOMAIN');}
 async function driveHealth(env:Env,d:DriveRow){try{const {response,domain}=await callDrive(env,d,'health',{},false);const body=await response.json() as any;const typeMatches=body.drive_type===d.drive_type;return {ok:response.ok&&body.ok===true&&typeMatches,domain,body,error:!response.ok?`HTTP ${response.status}`:(!typeMatches?`网盘类型不匹配：PHP=${body.drive_type} / Worker=${d.drive_type}`:'')};}catch(e){return {ok:false,domain:'',body:null,error:String(e)};}}
 function checkClientStatus(client:any,d:DriveRow){const tested=Array.isArray(client?.[d.id]);const statuses=tested?client[d.id]:[];const domains=parseJson<string[]>(d.domains_json,[]);const available=domains.filter(x=>statuses.some((s:any)=>s.url===x&&s.ok===true));return {tested,all:domains.length>0&&available.length===domains.length,any:available.length>0,available,failed:domains.filter(x=>!available.includes(x))};}
+
 const BACKUP_TABLES=['app_users','app_settings','drives','folders','files','articles','folder_migrations','logs','backup_runs','tags','login_attempts','id_registry'];
 async function createBackupArchive(env:Env,maxBytes:number){
  const entries:Record<string,Uint8Array>={};for(const t of BACKUP_TABLES){const r=await env.DB.prepare(`SELECT * FROM ${t}`).all<any>();entries[`database/${t}.json`]=strToU8(JSON.stringify(r.results||[]));}
@@ -34,14 +35,42 @@ async function createBackupArchive(env:Env,maxBytes:number){
  for(const d of drives){const x=await callDrive(env,d,'sync-export',{},true);const manifest=await x.response.json() as any;if(!x.response.ok||!manifest.ok)throw new Error(`${d.name}: sync-export 失败`);driveManifest.push({drive_id:d.id,generation:manifest.generation,count:manifest.count,domain:x.domain});entries[`drive_records/${d.id}.json`]=strToU8(JSON.stringify(manifest.items||[]));for(const rec of manifest.items||[]){exportedIds.add(rec.file_id);const data=await fetchDriveBlob(env,d,rec.file_id);total+=data.blob.byteLength;if(total>maxBytes)throw new Error(`备份文件总大小超过 Worker 安全限制 ${(maxBytes/1024/1024).toFixed(0)} MiB`);entries[`drives/${d.id}/${rec.file_id}.blob`]=new Uint8Array(data.blob);}}
  const missing=[...indexedIds].filter(id=>!exportedIds.has(id));if(missing.length)throw new Error(`D1 中有 ${missing.length} 个有效文件未能从数据盘导出 blob，已停止备份，示例 ID：${missing.slice(0,5).join(',')}`);entries['manifest.json']=strToU8(JSON.stringify({format:'PDBACKUP1',created_at:now(),version:'1.0.0',drive_manifest:driveManifest,blob_bytes:total,includes_blobs:true}));const zipped=zipSync(entries,{level:0});if(zipped.byteLength>maxBytes)throw new Error(`压缩包超过 Worker 安全限制 ${(maxBytes/1024/1024).toFixed(0)} MiB`);return {zipped,driveManifest,blobBytes:total};
 }
-async function deliverBackup(env:Env,zipped:Uint8Array,name:string,selected:string[]=[]){const backups=await driveRows(env,'backup');const targets=selected.length?backups.filter(x=>selected.includes(x.id)):backups;const results:any[]=[];for(const d of targets){try{const form=new FormData();form.set('name',name);form.set('archive',new Blob([zipped],{type:'application/zip'}),name);const r=await callDrive(env,d,'backup-upload',{method:'POST',body:form});const body=await r.response.json() as any;results.push({drive_id:d.id,ok:r.response.ok&&body.ok===true,body});}catch(e){results.push({drive_id:d.id,ok:false,error:String(e)});}}return results;}
+async function deliverBackup(env:Env,zipped:Uint8Array,name:string,selected:string[]=[]){const backups=await driveRows(env,'backup');const targets=selected.length?backups.filter(x=>selected.includes(x.id)):backups;const results:any[]=[];for(const d of targets){try{const form=new FormData();form.set('name',name);form.set('archive',new Blob([zipped.buffer as ArrayBuffer],{type:'application/zip'}),name);const r=await callDrive(env,d,'backup-upload',{method:'POST',body:form});const body=await r.response.json() as any;results.push({drive_id:d.id,ok:r.response.ok&&body.ok===true,body});}catch(e){results.push({drive_id:d.id,ok:false,error:String(e)});}}return results;}
+
 async function performSync(env:Env,source:DriveRow,targets:DriveRow[],confirmEmpty=false,confirmShrink=false){
- const exp=await callDrive(env,source,'sync-export',{},true);const manifest=await exp.response.json() as any;if(!exp.response.ok||!manifest.ok)throw new Error('主数据盘 sync-export 失败');if((manifest.count||0)===0&&!confirmEmpty)throw new Error('EMPTY_SNAPSHOT_CONFIRMATION_REQUIRED');for(const target of targets){const st=await callDrive(env,target,'sync-status',{},true);const status=await st.response.json() as any;const currentCount=Number(status.file_count||0);if(currentCount>=3&&Number(manifest.count||0)<currentCount*0.5&&!confirmShrink)throw new Error(`SYNC_SHRINK_CONFIRMATION_REQUIRED: 备用盘 ${target.name} 当前 ${currentCount} 个文件，主盘清单仅 ${manifest.count} 个，疑似数据大幅减少；需要管理员明确确认后才能覆盖。`);}const results:any[]=[];
+ const exp=await callDrive(env,source,'sync-export',{},true);const manifest=await exp.response.json() as any;if(!exp.response.ok||!manifest.ok)throw new Error('主数据盘 sync-export 失败');if((manifest.count||0)===0&&!confirmEmpty)throw new Error('EMPTY_SNAPSHOT_CONFIRMATION_REQUIRED');
+ for(const target of targets){
+  let currentCount=0;
+  try{
+   const st=await callDrive(env,target,'health',{},false);
+   const status=await st.response.json() as any;
+   currentCount=Number(status.file_count||0);
+  }catch{currentCount=0;}
+  if(currentCount>=3&&Number(manifest.count||0)<currentCount*0.5&&!confirmShrink)throw new Error(`SYNC_SHRINK_CONFIRMATION_REQUIRED: 备用盘 ${target.name} 当前 ${currentCount} 个文件，主盘清单仅 ${manifest.count} 个，疑似数据大幅减少；需要管理员明确确认后才能覆盖。`);
+ }
+ const results:any[]=[];
  for(const target of targets){const batch=randomToken(12);try{const start=await callDrive(env,target,'sync-start',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({batch_id:batch,expected_count:manifest.count,file_ids:(manifest.items||[]).map((x:any)=>x.file_id),source_generation:manifest.generation,confirm_empty_snapshot:confirmEmpty})},true);if(!start.response.ok)throw new Error(`sync-start HTTP ${start.response.status}`);for(const rec of manifest.items||[]){const downloaded=await fetchDriveBlob(env,source,rec.file_id);const f=new FormData();f.set('batch_id',batch);f.set('file_id',rec.file_id);f.set('record',JSON.stringify(rec));f.set('file',new Blob([downloaded.blob]),`${rec.file_id}.blob`);const uploaded=await callDrive(env,target,'sync-file',{method:'POST',body:f},true);if(!uploaded.response.ok)throw new Error(`sync-file ${rec.file_id} HTTP ${uploaded.response.status}`);}const commit=await callDrive(env,target,'sync-commit',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({batch_id:batch})},true);if(!commit.response.ok)throw new Error(`sync-commit HTTP ${commit.response.status}`);results.push({drive_id:target.id,ok:true,count:manifest.count});}catch(e){results.push({drive_id:target.id,ok:false,error:String(e)});}}
  return {source:source.id,generation:manifest.generation,count:manifest.count,results};
 }
 async function uploadToDrive(env:Env,d:DriveRow,id:string,blob:Blob,fields:{metadata:string;encrypted:string;mime:string;name:string}){const form=new FormData();form.set('file_id',id);form.set('file',blob,fields.name||`${id}.blob`);form.set('metadata',fields.metadata);form.set('encrypted',fields.encrypted);form.set('mime',fields.mime);const result=await callDrive(env,d,'upload',{method:'POST',body:form});const body=await result.response.json() as any;if(!result.response.ok||!body.ok)throw new Error(body.message||body.error||`UPLOAD_HTTP_${result.response.status}`);return {domain:result.domain,body};}
 async function fetchDriveBlob(env:Env,d:DriveRow,id:string){const {response,domain}=await callDrive(env,d,'download',{},false,{file_id:id});if(!response.ok)throw new Error(`DOWNLOAD_HTTP_${response.status}`);return {blob:await response.arrayBuffer(),domain,headers:response.headers};}
+
+// Real-time synchronization helper: triggers data -> replica sync
+async function triggerRealtimeSync(env:Env){
+ try{
+  const sources=await driveRows(env,'data'),replicas=await driveRows(env,'replica');
+  if(!sources.length||!replicas.length)return;
+  await performSync(env,sources[0],replicas,true,true);
+  await setSetting(env,'last_replica_sync_at',now());
+  await setSetting(env,'needs_replica_sync','0');
+  await log(env,'replica.realtime_sync',{status:'success',source:sources[0].id,target_count:replicas.length},'info');
+ }catch(e){
+  console.warn('REALTIME_SYNC_FAILED',e);
+  await setSetting(env,'needs_replica_sync','1');
+  await log(env,'replica.realtime_sync.failed',{error:String(e)},'warning');
+ }
+}
+
 const REQUIRED_MIGRATIONS=['0001_init.sql','0002_seed.sql','0003_relations.sql','0004_settings_username.sql','0005_login_rate_limit.sql','0006_global_id_registry.sql'];
 const REQUIRED_TABLES=['app_users','app_settings','drives','folders','files','articles','folder_migrations','logs','backup_runs','tags','login_attempts','id_registry'];
 const REQUIRED_COLUMNS:Record<string,string[]>={
@@ -58,7 +87,6 @@ const REQUIRED_COLUMNS:Record<string,string[]>={
  login_attempts:['id','ip_hash','attempted_at','success'],
  id_registry:['object_id','object_type','created_at']
 };
-// Cloudflare runtime may create this internal table; it is not owned by this application.
 const CLOUDFLARE_SYSTEM_TABLES=['_cf_KV'];
 const INSTALLER_TABLES=['d1_migrations','_pdb_install_lock',...CLOUDFLARE_SYSTEM_TABLES,...REQUIRED_TABLES];
 async function tableNames(env:Env){const t=await env.DB.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").all<any>();return new Set<string>((t.results||[]).map((x:any)=>String(x.name)));}
@@ -81,8 +109,6 @@ async function inspectInstallation(env:Env){
   const incompatibleColumns=missingColumns.filter(x=>!repairableColumns.has(x));
   const migrationsApplied=missingTables.length===0&&missingColumns.length===0&&REQUIRED_MIGRATIONS.every(x=>migrationNames.includes(x));
   const initialized=migrationsApplied?!!(await env.DB.prepare('SELECT id FROM app_users WHERE id=1').first<any>()):false;
-  // 允许空库、安装器上次中断留下的本项目部分表，以及仅存在 D1 迁移元数据的库继续安装。
-  // 不认识的表或无法通过现有迁移安全补齐的列会阻止安装，避免误改其他项目数据库。
   const installable=unknown.length===0&&incompatibleColumns.length===0&&!migrationsApplied;
   return {db_bound:true,migrations_applied:migrationsApplied,initialized,installable,existing_tables:[...names],missing_tables:missingTables,missing_columns:missingColumns,incompatible_columns:incompatibleColumns,unknown_tables:unknown,missing_migrations:REQUIRED_MIGRATIONS.filter(x=>!migrationNames.includes(x)),db_error:incompatibleColumns.length?`存在无法自动补齐的字段：${incompatibleColumns.join(', ')}`:unknown.length?`存在非本项目表：${unknown.join(', ')}`:''};
  }catch(e){return {db_bound:true,migrations_applied:false,initialized:false,installable:false,existing_tables:[],missing_tables:REQUIRED_TABLES,db_error:String(e)};}
@@ -96,7 +122,6 @@ async function acquireInstallLock(env:Env){
 }
 async function releaseInstallLock(env:Env,token:string){await env.DB.prepare("DELETE FROM _pdb_install_lock WHERE lock_key='initial-install' AND token=?").bind(token).run().catch(()=>{});}
 async function applyInitialSchema(env:Env,heldToken?:string){
- // 每条 SQL 独立提交；中途失败后再次运行时，CREATE/INSERT 可安全重试，ALTER ADD COLUMN 会先检查列是否存在。
  const token=heldToken||await acquireInstallLock(env);
  try{
   const statements=INITIAL_SCHEMA_SQL.split(';').map(x=>x.replace(/^\s*--.*$/gm,'').trim()).filter(Boolean);
@@ -105,7 +130,6 @@ async function applyInitialSchema(env:Env,heldToken?:string){
    if(alter){const cols=await tableColumns(env,alter[1]);if(cols.has(alter[2]))continue;}
    await env.DB.prepare(raw).run();
   }
-  // 核验每张表的核心字段、全部迁移记录及默认配置，任何一项失败都不返回安装成功。
   const state=await inspectInstallation(env);
   if(!state.migrations_applied)throw new Error(`INSTALL_VERIFY_FAILED tables=${(state.missing_tables||[]).join(',')} columns=${(state.missing_columns||[]).join(',')} migrations=${(state.missing_migrations||[]).join(',')}`);
   const seed=await env.DB.prepare("SELECT COUNT(*) AS n FROM app_settings").first<any>();
@@ -116,7 +140,7 @@ async function applyInitialSchema(env:Env,heldToken?:string){
  }
 }
 
-async function api(req:Request,env:Env):Promise<Response>{
+async function api(req:Request,env:Env,ctx?:ExecutionContext):Promise<Response>{
  const url=new URL(req.url), path=url.pathname.replace(/\/+$/,'')||'/'; const method=req.method; const requestId=req.headers.get('cf-ray')||randomToken(8);
  if(method==='OPTIONS')return new Response(null,{status:204,headers:{'access-control-allow-methods':'GET,POST,PUT,DELETE,OPTIONS','access-control-allow-headers':'content-type,x-settings-token','access-control-max-age':'600'}});
  if(path==='/api/installation/status'&&method==='GET'){
@@ -144,7 +168,6 @@ async function api(req:Request,env:Env):Promise<Response>{
  if(path==='/api/health')return json({ok:true,service:'personal-database-worker',version:'1.0.9',time:now(),database_bound:!!env.DB});
  if(!env.DB)return err('DATABASE_NOT_BOUND',503,'D1 尚未绑定。请按照安装向导绑定 D1 数据库后刷新页面。');
  if(path==='/api/setup'&&method==='POST'){
-  // 首次管理员注册公开开放；通过 app_users(id=1) 主键确保并发请求只能有一个注册成功。创建后接口永久关闭。
   const origin=req.headers.get('origin');if(origin&&origin!==url.origin)return err('SETUP_ORIGIN_FORBIDDEN',403,'初始化请求必须来自当前网站。');
   const b=await req.json().catch(()=>null);if(!b||!b.username||!b.password||!b.settings_username||!b.settings_password)return err('INVALID_SETUP',400,'请完整填写两套管理员账号和密码。');
   const exists=await env.DB.prepare('SELECT id FROM app_users WHERE id=1').first();if(exists)return err('ALREADY_INITIALIZED',409,'管理员账户已经创建，请直接登录。');
@@ -173,7 +196,6 @@ async function api(req:Request,env:Env):Promise<Response>{
   let resetToken='';
   try{
    resetToken=await acquireInstallLock(env);
-   // 按外键依赖顺序逐表删除；逐条执行使中断后可再次重试，不触碰其他项目的表。
    for(const table of ['files','articles','folder_migrations','id_registry','tags','backup_runs','logs','login_attempts','drives','folders','app_settings','app_users','d1_migrations'])await env.DB.prepare(`DROP TABLE IF EXISTS ${table}`).run();
    await applyInitialSchema(env,resetToken);
    const verified=await inspectInstallation(env);if(!verified.migrations_applied)throw new Error('REINSTALL_VERIFY_FAILED');
@@ -199,9 +221,36 @@ async function api(req:Request,env:Env):Promise<Response>{
  if(path==='/api/drives/health'&&method==='POST'){
   const drives=await driveRows(env);const client=await req.json().catch(()=>({}));const items=[];for(const d of drives){const server=await driveHealth(env,d);const browser=checkClientStatus(client,d);let status='不可用';if(server.ok&&!browser.tested)status='用户端未检测';else if(server.ok&&browser.all)status='可用';else if(server.ok&&browser.any)status='部分域名不可用但仍有可用域名';else if(server.ok&&!browser.any)status='用户端无可用域名';else status='服务端 API 不可用';const item={id:d.id,name:d.name,drive_type:d.drive_type,status,server_ok:server.ok,server_domain:server.domain,server_error:server.error,client_tested:browser.tested,client_available:browser.available,client_failed:browser.failed,health:server.body};items.push(item);await env.DB.prepare('UPDATE drives SET last_health_json=?,last_checked_at=? WHERE id=?').bind(JSON.stringify(item),now(),d.id).run();}return json({ok:true,items});
  }
- if(path==='/api/folders'&&method==='GET'){const r=await env.DB.prepare('SELECT * FROM folders ORDER BY name').all();return json({ok:true,items:r.results||[]});}
+ if(path==='/api/folders'&&method==='GET'){
+  const r=await env.DB.prepare(`SELECT f.folder_code, f.name, f.description, f.created_at, f.updated_at,
+    (SELECT COUNT(*) FROM files WHERE folder_code=f.folder_code AND deleted_at IS NULL AND trashed_at IS NULL) as file_count,
+    (SELECT COUNT(*) FROM articles WHERE folder_code=f.folder_code AND deleted_at IS NULL) as article_count
+    FROM folders f ORDER BY f.created_at DESC`).all();
+  return json({ok:true,items:r.results||[]});
+ }
  if(path==='/api/folders'&&method==='POST'){
-  if(!await requireSettings(req,env))return err('SETTINGS_UNLOCK_REQUIRED',403);const b=await req.json().catch(()=>null);if(!b||!/^([A-Z0-9]{5})$/.test(b.folder_code||'')||!text(b.name,100))return err('INVALID_FOLDER');await env.DB.prepare('INSERT INTO folders(folder_code,name,description,created_at,updated_at) VALUES(?,?,?,?,?) ON CONFLICT(folder_code) DO UPDATE SET name=excluded.name,description=excluded.description,updated_at=excluded.updated_at').bind(b.folder_code,text(b.name,100),text(b.description,500),now(),now()).run();return json({ok:true});
+  if(!await requireSettings(req,env))return err('SETTINGS_UNLOCK_REQUIRED',403);
+  const b=await req.json().catch(()=>null);
+  const code=text(b?.folder_code,5).toUpperCase();
+  if(!b||!/^[A-Z0-9]{5}$/.test(code)||!text(b.name,100))return err('INVALID_FOLDER',400,'板块编码必须为 5 位大写字母/数字，且名称不能为空');
+  await env.DB.prepare('INSERT INTO folders(folder_code,name,description,created_at,updated_at) VALUES(?,?,?,?,?) ON CONFLICT(folder_code) DO UPDATE SET name=excluded.name,description=excluded.description,updated_at=excluded.updated_at').bind(code,text(b.name,100),text(b.description,500),now(),now()).run();
+  await log(env,'folder.save',{folder_code:code,name:text(b.name,100)});
+  return json({ok:true,folder_code:code});
+ }
+ if(path.startsWith('/api/folders/')&&method==='DELETE'){
+  if(!await requireSettings(req,env))return err('SETTINGS_UNLOCK_REQUIRED',403);
+  const code=decodeURIComponent(path.split('/').pop()||'').toUpperCase();
+  const f=await env.DB.prepare('SELECT folder_code FROM folders WHERE folder_code=?').bind(code).first();
+  if(!f)return err('FOLDER_NOT_FOUND',404,'未找到对应板块');
+  const fileCount=await env.DB.prepare('SELECT COUNT(*) as n FROM files WHERE folder_code=? AND deleted_at IS NULL').bind(code).first<any>();
+  const artCount=await env.DB.prepare('SELECT COUNT(*) as n FROM articles WHERE folder_code=? AND deleted_at IS NULL').bind(code).first<any>();
+  const total=Number(fileCount?.n||0)+Number(artCount?.n||0);
+  if(total>0&&url.searchParams.get('force')!=='true'){
+   return err('FOLDER_NOT_EMPTY',409,`该板块下仍有 ${total} 个资源（${fileCount?.n||0} 个文件，${artCount?.n||0} 篇文章），请先迁移或清空资源后再删除板块。`);
+  }
+  await env.DB.prepare('DELETE FROM folders WHERE folder_code=?').bind(code).run();
+  await log(env,'folder.delete',{folder_code:code},'warning',requestId);
+  return json({ok:true,deleted:code});
  }
  if(path==='/api/folders/migrate'&&method==='POST'){
   if(!await requireSettings(req,env))return err('SETTINGS_UNLOCK_REQUIRED',403);const b=await req.json().catch(()=>null);if(!b||!/^([A-Z0-9]{5})$/.test(b.folder_code||'')||!text(b.old_path,200)||!text(b.new_path,200))return err('INVALID_MIGRATION');const newCode=text(b.new_folder_code,5);if(newCode&&!/^[A-Z0-9]{5}$/.test(newCode))return err('INVALID_NEW_FOLDER_CODE');if(newCode){const exists=await env.DB.prepare('SELECT folder_code FROM folders WHERE folder_code=?').bind(newCode).first();if(!exists)return err('NEW_FOLDER_NOT_FOUND',404);await env.DB.prepare('UPDATE files SET folder_code=? WHERE folder_code=?').bind(newCode,b.folder_code).run();await env.DB.prepare('UPDATE articles SET folder_code=? WHERE folder_code=?').bind(newCode,b.folder_code).run();}await env.DB.prepare('INSERT INTO folder_migrations(folder_code,old_path,new_path,changed_at,note) VALUES(?,?,?,?,?)').bind(b.folder_code,text(b.old_path,200),text(b.new_path,200),now(),text(b.note,500)).run();await log(env,'folder.migrate',{...b,updated_folder_code:newCode||null},'warning');return json({ok:true,updated_folder_code:newCode||null});
@@ -219,18 +268,33 @@ async function api(req:Request,env:Env):Promise<Response>{
   if(unavailable.length&&confirm&&checks.every(x=>!x.available))return err('NO_AVAILABLE_TARGET',409,'没有可上传的目标盘');
   const buf=await file.arrayBuffer();const signature=new Uint8Array(buf,0,Math.min(4,buf.byteLength));if(signature.length!==4||String.fromCharCode(...signature)!=='PDB1')return err('BROWSER_ENCRYPTION_REQUIRED',422,'文件必须先由浏览器端 AES-GCM 加密');const sha=await sha256Hex(buf);const map=parseJson<Record<string,string>>(await getSetting(env,'id_prefix_map','{}'),{});const kind=text(form.get('kind'),20);const prefix=text(form.get('prefix')||map[ext]||map[kind]||map.default||'B',1).toUpperCase();if(!/^[A-Z]$/.test(prefix))return err('INVALID_PREFIX');let id='';const requestedId=text(form.get('file_id'),32);if(requestedId){if(!validId(requestedId)||requestedId.slice(13,18)!==folder)return err('INVALID_RESERVED_FILE_ID');const r=await env.DB.prepare("UPDATE id_registry SET object_type='file' WHERE object_id=? AND object_type='reserved'").bind(requestedId).run();if(r.meta.changes)id=requestedId;else return err('FILE_ID_NOT_RESERVED',409,'指定 ID 未预留或已被其他对象使用');}else{for(let i=0;i<12;i++){const candidate=makeId(prefix,folder);const reserved=await env.DB.prepare('INSERT OR IGNORE INTO id_registry(object_id,object_type,created_at) VALUES(?,?,?)').bind(candidate,'file',now()).run();if(reserved.meta.changes){id=candidate;break;}}}if(!id)return err('ID_GENERATION_FAILED',500);const phpMeta=JSON.stringify({folder_code:folder,category,worker_encrypted_metadata:true});const results:any[]=[];for(const c of checks){if(!c.available){results.push({drive_id:c.drive.id,drive_name:c.drive.name,status:'skipped',reason:'用户确认仅上传到可用盘',user_confirmed:true});continue;}try{const blob=new Blob([buf],{type:'application/octet-stream'});const uploaded=await uploadToDrive(env,c.drive,id,blob,{metadata:phpMeta,encrypted:'1',mime:text(form.get('mime'),120)||'application/octet-stream',name:text(form.get('filename'),180)||`${id}.${ext||'bin'}`});results.push({drive_id:c.drive.id,drive_name:c.drive.name,status:'success',domain:uploaded.domain,sha256:uploaded.body.sha256,bytes:uploaded.body.bytes});}catch(e){results.push({drive_id:c.drive.id,drive_name:c.drive.name,status:'failed',reason:String(e),user_confirmed:false});}}
   const success=results.filter(x=>x.status==='success');const placements=success.map(x=>({drive_id:x.drive_id,domain:x.domain,sha256:x.sha256,bytes:x.bytes,status:'active'}));if(success.length===0)await env.DB.prepare('DELETE FROM id_registry WHERE object_id=?').bind(id).run();if(success.length>0)await env.DB.prepare('INSERT INTO files(file_id,prefix,folder_code,extension,mime,created_at,bytes,sha256,encrypted,metadata_cipher,placements_json,related_ids_json,category,source_name) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)').bind(id,prefix,folder,ext,text(form.get('mime'),120)||'application/octet-stream',now(),file.size,sha,1,metadataCipher,JSON.stringify(placements),JSON.stringify(parseJson<string[]>(text(form.get('related_ids'),5000),[]).filter(validId)),'','').run();
-  await log(env,'file.upload',{file_id:id,selected:unique,results,partial:success.length!==unique.length},success.length===unique.length?'info':'warning',requestId);return json({ok:success.length===unique.length,partial:success.length!==unique.length,file_id:id,results,summary:success.length===unique.length?'全部目标盘上传成功':success.length===0?'全部目标盘上传失败':`部分成功：${success.length}/${unique.length} 个目标盘成功`},201);
+  await log(env,'file.upload',{file_id:id,selected:unique,results,partial:success.length!==unique.length},success.length===unique.length?'info':'warning',requestId);
+  // Real-time synchronization: trigger replication to replica drives immediately
+  if(success.length>0&&ctx){ctx.waitUntil(triggerRealtimeSync(env));}
+  return json({ok:success.length===unique.length,partial:success.length!==unique.length,file_id:id,results,realtime_synced:success.length>0,summary:success.length===unique.length?'全部目标盘上传成功（已触发备用盘实时同步）':success.length===0?'全部目标盘上传失败':`部分成功：${success.length}/${unique.length} 个目标盘成功`},201);
  }
  if(path.startsWith('/api/files/')&&path.endsWith('/download')&&method==='GET'){
   const id=path.split('/')[3];if(!validId(id))return err('INVALID_FILE_ID');const row=await env.DB.prepare('SELECT placements_json,source_name FROM files WHERE file_id=? AND deleted_at IS NULL AND trashed_at IS NULL').bind(id).first<any>();if(!row)return err('FILE_NOT_FOUND',404);const placements=parseJson<any[]>(row.placements_json,[]);const requested=url.searchParams.get('drive')||'';const dataDrives=await driveRows(env,'data'),replicaDrives=await driveRows(env,'replica');const ordered:DriveRow[]=[...placements.map(p=>dataDrives.find(d=>d.id===p.drive_id)).filter((d):d is DriveRow=>!!d),...dataDrives].filter((d,i,a)=>a.findIndex(x=>x.id===d.id)===i);if(requested){ordered.sort((a,b)=>(a.id===requested?-1:b.id===requested?1:0));}const candidates=[...ordered,...replicaDrives];let lastError='';for(let i=0;i<candidates.length;i++){const d=candidates[i];try{const result=await fetchDriveBlob(env,d,id);if(i>0)await log(env,'file.download.failover',{file_id:id,requested_drive:requested||ordered[0]?.id,actual_drive:d.id},'warning',requestId);return new Response(result.blob,{status:200,headers:{'content-type':'application/octet-stream','content-disposition':`attachment; filename="${id}.blob"`,'cache-control':'no-store','x-file-id':id,'x-source-drive':d.id}});}catch(e){lastError=String(e);}}return err('DOWNLOAD_FAILED',502,lastError||'没有可用的数据盘或备用盘副本');
  }
  if(path.startsWith('/api/files/')&&path.endsWith('/metadata')&&method==='PUT'){
-  const id=path.split('/')[3];if(!validId(id))return err('INVALID_FILE_ID');const b=await req.json().catch(()=>null);if(!b||!b.metadata_cipher)return err('INVALID_METADATA');const r=await env.DB.prepare('UPDATE files SET metadata_cipher=?,related_ids_json=?,category=? WHERE file_id=? AND deleted_at IS NULL AND trashed_at IS NULL').bind(text(b.metadata_cipher,1000000),JSON.stringify(Array.isArray(b.related_ids)?b.related_ids.filter((x:string)=>validId(x)):[]),'',id).run();if(!r.meta.changes)return err('FILE_NOT_FOUND',404);await log(env,'file.metadata.update',{file_id:id});return json({ok:true});
+  const id=path.split('/')[3];if(!validId(id))return err('INVALID_FILE_ID');const b=await req.json().catch(()=>null);if(!b||!b.metadata_cipher)return err('INVALID_METADATA');const r=await env.DB.prepare('UPDATE files SET metadata_cipher=?,related_ids_json=?,category=? WHERE file_id=? AND deleted_at IS NULL AND trashed_at IS NULL').bind(text(b.metadata_cipher,1000000),JSON.stringify(Array.isArray(b.related_ids)?b.related_ids.filter((x:string)=>validId(x)):[]),'',id).run();if(!r.meta.changes)return err('FILE_NOT_FOUND',404);await log(env,'file.metadata.update',{file_id:id});if(ctx)ctx.waitUntil(triggerRealtimeSync(env));return json({ok:true});
  }
  if(path==='/api/trash'&&method==='GET'){const r=await env.DB.prepare('SELECT file_id,folder_code,extension,created_at,bytes,category,source_name,trashed_at,placements_json FROM files WHERE trashed_at IS NOT NULL AND deleted_at IS NULL ORDER BY trashed_at DESC').all<any>();return json({ok:true,items:(r.results||[]).map(x=>({...x,placements:parseJson(x.placements_json,[])}))});}
- if(path.startsWith('/api/files/')&&path.endsWith('/restore')&&method==='POST'){const id=path.split('/')[3];if(!validId(id))return err('INVALID_FILE_ID');const r=await env.DB.prepare('UPDATE files SET trashed_at=NULL WHERE file_id=? AND deleted_at IS NULL').bind(id).run();if(!r.meta.changes)return err('FILE_NOT_FOUND',404);await log(env,'file.restore',{file_id:id});return json({ok:true});}
+ if(path.startsWith('/api/files/')&&path.endsWith('/restore')&&method==='POST'){const id=path.split('/')[3];if(!validId(id))return err('INVALID_FILE_ID');const r=await env.DB.prepare('UPDATE files SET trashed_at=NULL WHERE file_id=? AND deleted_at IS NULL').bind(id).run();if(!r.meta.changes)return err('FILE_NOT_FOUND',404);await log(env,'file.restore',{file_id:id});if(ctx)ctx.waitUntil(triggerRealtimeSync(env));return json({ok:true});}
  if(path.startsWith('/api/files/')&&path.endsWith('/delete')&&method==='POST'){
-  const id=path.split('/')[3];if(!validId(id))return err('INVALID_FILE_ID');const b=await req.json().catch(()=>({}));if(b.permanent===true&&!await requireSettings(req,env))return err('SETTINGS_UNLOCK_REQUIRED',403);const row=await env.DB.prepare('SELECT placements_json FROM files WHERE file_id=? AND deleted_at IS NULL').bind(id).first<any>();if(!row)return err('FILE_NOT_FOUND',404);if(b.permanent===true){const placements=parseJson<any[]>(row.placements_json,[]);const drives=await driveRows(env,'data');const results=[];for(const p of placements){const d=drives.find(x=>x.id===p.drive_id);if(!d)continue;try{const r=await callDrive(env,d,'delete',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({file_id:id})});results.push({drive_id:d.id,ok:r.response.ok});}catch(e){results.push({drive_id:d.id,ok:false,error:String(e)});}}const allOk=results.every(x=>x.ok);if(allOk)await env.DB.prepare('UPDATE files SET deleted_at=? WHERE file_id=?').bind(now(),id).run();await log(env,'file.purge',{file_id:id,results,deleted:allOk},'warning',requestId);return json({ok:allOk,deleted:allOk,results,message:allOk?'数据盘文件已删除，备用盘将在下一次同步时清除':'部分数据盘删除失败，索引仍保留在回收站，请修复网盘后重试'});}await env.DB.prepare('UPDATE files SET trashed_at=? WHERE file_id=?').bind(now(),id).run();await log(env,'file.trash',{file_id:id},'warning',requestId);return json({ok:true,file_id:id,trashed:true,blob_retained:true});
+  const id=path.split('/')[3];if(!validId(id))return err('INVALID_FILE_ID');const b=await req.json().catch(()=>({}));if(b.permanent===true&&!await requireSettings(req,env))return err('SETTINGS_UNLOCK_REQUIRED',403);const row=await env.DB.prepare('SELECT placements_json FROM files WHERE file_id=? AND deleted_at IS NULL').bind(id).first<any>();if(!row)return err('FILE_NOT_FOUND',404);
+  if(b.permanent===true){
+   const placements=parseJson<any[]>(row.placements_json,[]);const drives=await driveRows(env,'data');const results=[];
+   for(const p of placements){const d=drives.find(x=>x.id===p.drive_id);if(!d)continue;try{const r=await callDrive(env,d,'delete',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({file_id:id})});results.push({drive_id:d.id,ok:r.response.ok});}catch(e){results.push({drive_id:d.id,ok:false,error:String(e)});}}
+   const allOk=results.every(x=>x.ok);
+   if(allOk)await env.DB.prepare('UPDATE files SET deleted_at=? WHERE file_id=?').bind(now(),id).run();
+   await log(env,'file.purge',{file_id:id,results,deleted:allOk},'warning',requestId);
+   if(ctx)ctx.waitUntil(triggerRealtimeSync(env));
+   return json({ok:allOk,deleted:allOk,results,message:allOk?'数据盘文件已删除，已触发备用盘实时同步':'部分数据盘删除失败，索引仍保留在回收站，请修复网盘后重试'});
+  }
+  await env.DB.prepare('UPDATE files SET trashed_at=? WHERE file_id=?').bind(now(),id).run();
+  await log(env,'file.trash',{file_id:id},'warning',requestId);
+  return json({ok:true,file_id:id,trashed:true,blob_retained:true});
  }
  if(path==='/api/articles'&&method==='GET'){const r=await env.DB.prepare('SELECT article_id,folder_code,syntax,created_at,updated_at,content_cipher,attachment_ids_json FROM articles WHERE deleted_at IS NULL ORDER BY updated_at DESC').all<any>();return json({ok:true,items:(r.results||[]).map(x=>({...x,attachment_ids:parseJson(x.attachment_ids_json,[])}))});}
  if(path==='/api/articles'&&method==='POST'){
@@ -242,30 +306,142 @@ async function api(req:Request,env:Env):Promise<Response>{
  if(path==='/api/events'&&method==='POST'){const b=await req.json().catch(()=>({}));await log(env,text(b.action,100)||'client.event',b.detail||{},text(b.level,20)||'info',requestId);return json({ok:true});}
  if(path==='/api/logs'&&method==='GET'){const limit=Math.max(1,Math.min(500,Number(url.searchParams.get('limit')||100)));const r=await env.DB.prepare('SELECT id,created_at,level,action,detail_json,request_id FROM logs ORDER BY id DESC LIMIT ?').bind(limit).all<any>();return json({ok:true,items:(r.results||[]).map(x=>({...x,details:parseJson(x.detail_json,{})}))});}
  if(path==='/api/backup/export'&&method==='POST'){
-  if(!await requireSettings(req,env))return err('SETTINGS_UNLOCK_REQUIRED',403);const b=await req.json().catch(()=>({}));const maxBytes=Math.max(1024*1024,Math.min(50*1024*1024,Number(env.MAX_BACKUP_BYTES||41943040)));let archive;try{archive=await createBackupArchive(env,maxBytes);}catch(e){await log(env,'backup.export.failed',{error:String(e)},'error',requestId);return err('BACKUP_BUILD_FAILED',502,String(e));}const name=`BEIFEN${new Date(Date.now()+8*3600000).toISOString().replace(/[-:TZ.]/g,'').slice(0,12)}.zip`;const results=await deliverBackup(env,archive.zipped,name,Array.isArray(b.backup_drive_ids)?b.backup_drive_ids:[]);await env.DB.prepare('INSERT INTO backup_runs(created_at,status,filename,bytes,detail_json) VALUES(?,?,?,?,?)').bind(now(),results.length&&results.every(x=>x.ok)?'success':'partial',name,archive.zipped.byteLength,JSON.stringify({results,drive_manifest:archive.driveManifest,blob_bytes:archive.blobBytes})).run();await log(env,'backup.export',{name,bytes:archive.zipped.byteLength,results,blob_bytes:archive.blobBytes},'warning',requestId);return json({ok:results.length>0&&results.every(x=>x.ok),filename:name,bytes:archive.zipped.byteLength,blob_bytes:archive.blobBytes,results,manifest:archive.driveManifest},200);
+  if(!await requireSettings(req,env))return err('SETTINGS_UNLOCK_REQUIRED',403);const b=await req.json().catch(()=>({}));const maxBytes=Math.max(1024*1024,Math.min(50*1024*1024,Number(env.MAX_BACKUP_BYTES||41943040)));let archive;try{archive=await createBackupArchive(env,maxBytes);}catch(e){await log(env,'backup.export.failed',{error:String(e)},'error',requestId);return err('BACKUP_BUILD_FAILED',502,String(e));}const name=`BEIFEN${new Date(Date.now()+8*3600000).toISOString().replace(/[-:TZ.]/g,'').slice(0,12)}.zip`;const results=await deliverBackup(env,archive.zipped,name,Array.isArray(b.backup_drive_ids)?b.backup_drive_ids:[]);await env.DB.prepare('INSERT INTO backup_runs(created_at,status,filename,bytes,detail_json) VALUES(?,?,?,?,?)').bind(now(),results.length&&results.every(x=>x.ok)?'success':'partial',name,archive.zipped.byteLength,JSON.stringify({results,drive_manifest:archive.driveManifest,blob_bytes:archive.blobBytes})).run();await setSetting(env,'last_backup_run_at',now());await log(env,'backup.export',{name,bytes:archive.zipped.byteLength,results,blob_bytes:archive.blobBytes},'warning',requestId);return json({ok:results.length>0&&results.every(x=>x.ok),filename:name,bytes:archive.zipped.byteLength,blob_bytes:archive.blobBytes,results,manifest:archive.driveManifest},200);
  }
  if(path==='/api/backup/import'&&method==='POST'){
   if(!await requireSettings(req,env))return err('SETTINGS_UNLOCK_REQUIRED',403);const form=await req.formData();const z=form.get('archive');if(!(z instanceof File))return err('ARCHIVE_REQUIRED');const maxBytes=Math.max(1024*1024,Math.min(50*1024*1024,Number(env.MAX_BACKUP_BYTES||41943040)));if(z.size>maxBytes)return err('ARCHIVE_TOO_LARGE',413);let entries:Record<string,Uint8Array>;try{entries=unzipSync(new Uint8Array(await z.arrayBuffer()));}catch{return err('INVALID_ZIP',422);}const manifest=parseJson<any>(strFromU8(entries['manifest.json']||new Uint8Array()),null);if(!manifest||manifest.format!=='PDBACKUP1')return err('INVALID_BACKUP_FORMAT',422);if(form.get('confirm_replace')!=='true')return err('IMPORT_CONFIRMATION_REQUIRED',409,'导入会覆盖同名元数据，请明确确认 confirm_replace=true');
   const tableNames=['app_users','app_settings','drives','folders','files','articles','folder_migrations','tags','backup_runs','logs','login_attempts','id_registry'];const selectedTables=tableNames.filter(t=>parseJson<string[]>(text(form.get('tables'),5000),tableNames).includes(t));for(const t of selectedTables){const raw=entries[`database/${t}.json`];if(!raw)continue;const rows=parseJson<any[]>(strFromU8(raw),[]);if(t==='app_users'){for(const r of rows)await env.DB.prepare('INSERT OR REPLACE INTO app_users(id,username,password_salt,password_hash,settings_username,settings_salt,settings_hash,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)').bind(r.id,r.username,r.password_salt,r.password_hash,r.settings_username||'settings-admin',r.settings_salt,r.settings_hash,r.created_at||now(),r.updated_at||now()).run();}else if(t==='app_settings'){for(const r of rows)await env.DB.prepare('INSERT OR REPLACE INTO app_settings(key,value,updated_at) VALUES(?,?,?)').bind(r.key,r.value,r.updated_at||now()).run();}else if(t==='drives'){for(const r of rows)await env.DB.prepare('INSERT OR REPLACE INTO drives(id,name,drive_type,domains_json,api_secret_enc,sync_secret_enc,priority,enabled,last_health_json,last_checked_at,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)').bind(r.id,r.name,r.drive_type,r.domains_json,r.api_secret_enc,r.sync_secret_enc,r.priority,r.enabled,r.last_health_json,r.last_checked_at,r.created_at||now(),r.updated_at||now()).run();}else if(t==='folders'){for(const r of rows)await env.DB.prepare('INSERT OR REPLACE INTO folders(folder_code,name,description,created_at,updated_at) VALUES(?,?,?,?,?)').bind(r.folder_code,r.name,r.description||'',r.created_at||now(),r.updated_at||now()).run();}else if(t==='files'){for(const r of rows)await env.DB.prepare('INSERT OR REPLACE INTO files(file_id,prefix,folder_code,extension,mime,created_at,bytes,sha256,encrypted,metadata_cipher,placements_json,related_ids_json,category,source_name,deleted_at,trashed_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').bind(r.file_id,r.prefix,r.folder_code,r.extension,r.mime,r.created_at,r.bytes,r.sha256,r.encrypted,r.metadata_cipher,r.placements_json||'[]',r.related_ids_json||'[]',r.category||'',r.source_name||'',r.deleted_at,r.trashed_at).run();}else if(t==='articles'){for(const r of rows)await env.DB.prepare('INSERT OR REPLACE INTO articles(article_id,folder_code,syntax,created_at,updated_at,content_cipher,attachment_ids_json,deleted_at) VALUES(?,?,?,?,?,?,?,?)').bind(r.article_id,r.folder_code,r.syntax,r.created_at,r.updated_at,r.content_cipher,r.attachment_ids_json||'[]',r.deleted_at).run();}else if(t==='folder_migrations'){for(const r of rows)await env.DB.prepare('INSERT INTO folder_migrations(folder_code,old_path,new_path,changed_at,note) VALUES(?,?,?,?,?)').bind(r.folder_code,r.old_path,r.new_path,r.changed_at||now(),r.note||'').run();}else if(t==='tags'){for(const r of rows)await env.DB.prepare('INSERT OR REPLACE INTO tags(tag,usage_count,updated_at) VALUES(?,?,?)').bind(r.tag,r.usage_count||0,r.updated_at||now()).run();}else if(t==='backup_runs'){for(const r of rows)await env.DB.prepare('INSERT INTO backup_runs(created_at,status,filename,bytes,detail_json) VALUES(?,?,?,?,?)').bind(r.created_at,r.status,r.filename,r.bytes,r.detail_json||'{}').run();}else if(t==='logs'){for(const r of rows)await env.DB.prepare('INSERT INTO logs(created_at,level,action,detail_json,request_id) VALUES(?,?,?,?,?)').bind(r.created_at,r.level,r.action,r.detail_json||'{}',r.request_id||'').run();}else if(t==='login_attempts'){for(const r of rows)await env.DB.prepare('INSERT INTO login_attempts(ip_hash,attempted_at,success) VALUES(?,?,?)').bind(r.ip_hash,r.attempted_at,r.success||0).run();}else if(t==='id_registry'){for(const r of rows)await env.DB.prepare('INSERT OR IGNORE INTO id_registry(object_id,object_type,created_at) VALUES(?,?,?)').bind(r.object_id,r.object_type,r.created_at||now()).run();}}
-  await env.DB.prepare("INSERT OR IGNORE INTO id_registry(object_id,object_type,created_at) SELECT file_id,'file',created_at FROM files").run();await env.DB.prepare("INSERT OR IGNORE INTO id_registry(object_id,object_type,created_at) SELECT article_id,'article',created_at FROM articles").run();const targetDrives=await driveRows(env,'data');const restoreResults:any[]=[];if(selectedTables.includes('files'))for(const dm of manifest.drive_manifest||[]){const target=targetDrives.find(x=>x.id===dm.drive_id);const records=parseJson<any[]>(strFromU8(entries[`drive_records/${dm.drive_id}.json`]||new Uint8Array()),[]);if(!target){restoreResults.push({drive_id:dm.drive_id,ok:false,error:'未配置同 ID 数据盘，跳过该盘文件恢复'});continue;}for(const rec of records){const blobBytes=entries[`drives/${dm.drive_id}/${rec.file_id}.blob`];if(!blobBytes){restoreResults.push({drive_id:dm.drive_id,file_id:rec.file_id,ok:false,error:'ZIP 缺少文件 blob'});continue;}try{const f=new FormData();f.set('file_id',rec.file_id);f.set('file',new Blob([blobBytes]),rec.original_name||`${rec.file_id}.blob`);f.set('metadata',JSON.stringify(rec.metadata||{}));f.set('encrypted',rec.encrypted?'1':'0');f.set('mime',rec.mime||'application/octet-stream');const r=await callDrive(env,target,'upload',{method:'POST',body:f});const body=await r.response.json() as any;if(!r.response.ok||!body.ok)throw new Error(body.error||`HTTP ${r.response.status}`);restoreResults.push({drive_id:target.id,file_id:rec.file_id,ok:true});const row=await env.DB.prepare('SELECT placements_json FROM files WHERE file_id=?').bind(rec.file_id).first<any>();const placements=parseJson<any[]>(row?.placements_json,[]).filter(x=>x.drive_id!==target.id);placements.push({drive_id:target.id,domain:r.domain,status:'active',sha256:body.sha256,bytes:body.bytes});await env.DB.prepare('UPDATE files SET placements_json=? WHERE file_id=?').bind(JSON.stringify(placements),rec.file_id).run();}catch(e){restoreResults.push({drive_id:target.id,file_id:rec.file_id,ok:false,error:String(e)});}}}
-  await log(env,'backup.import',{filename:z.name,bytes:z.size,manifest,restored:restoreResults},'warning',requestId);return json({ok:restoreResults.every(x=>x.ok),imported_tables:selectedTables.filter(t=>!!entries[`database/${t}.json`]),restored_files:restoreResults,warning:'跨账号迁移时必须保留原 APP_SECRET，才能解密 D1 中加密保存的 PHP 网盘密钥；如果更换 APP_SECRET，请在恢复后重新录入所有网盘密钥。'});
+  await env.DB.prepare("INSERT OR IGNORE INTO id_registry(object_id,object_type,created_at) SELECT file_id,'file',created_at FROM files").run();await env.DB.prepare("INSERT OR IGNORE INTO id_registry(object_id,object_type,created_at) SELECT article_id,'article',created_at FROM articles").run();const targetDrives=await driveRows(env,'data');const restoreResults:any[]=[];if(selectedTables.includes('files'))for(const dm of manifest.drive_manifest||[]){const target=targetDrives.find(x=>x.id===dm.drive_id);const records=parseJson<any[]>(strFromU8(entries[`drive_records/${dm.drive_id}.json`]||new Uint8Array()),[]);if(!target){restoreResults.push({drive_id:dm.drive_id,ok:false,error:'未配置同 ID 数据盘，跳过该盘文件恢复'});continue;}for(const rec of records){const blobBytes=entries[`drives/${dm.drive_id}/${rec.file_id}.blob`];if(!blobBytes){restoreResults.push({drive_id:dm.drive_id,file_id:rec.file_id,ok:false,error:'ZIP 缺少文件 blob'});continue;}try{const f=new FormData();f.set('file_id',rec.file_id);f.set('file',new Blob([blobBytes.buffer as ArrayBuffer]),rec.original_name||`${rec.file_id}.blob`);f.set('metadata',JSON.stringify(rec.metadata||{}));f.set('encrypted',rec.encrypted?'1':'0');f.set('mime',rec.mime||'application/octet-stream');const r=await callDrive(env,target,'upload',{method:'POST',body:f});const body=await r.response.json() as any;if(!r.response.ok||!body.ok)throw new Error(body.error||`HTTP ${r.response.status}`);restoreResults.push({drive_id:target.id,file_id:rec.file_id,ok:true});const row=await env.DB.prepare('SELECT placements_json FROM files WHERE file_id=?').bind(rec.file_id).first<any>();const placements=parseJson<any[]>(row?.placements_json,[]).filter(x=>x.drive_id!==target.id);placements.push({drive_id:target.id,domain:r.domain,status:'active',sha256:body.sha256,bytes:body.bytes});await env.DB.prepare('UPDATE files SET placements_json=? WHERE file_id=?').bind(JSON.stringify(placements),rec.file_id).run();}catch(e){restoreResults.push({drive_id:target.id,file_id:rec.file_id,ok:false,error:String(e)});}}}
+  await log(env,'backup.import',{filename:z.name,bytes:z.size,manifest,restored:restoreResults},'warning',requestId);return json({ok:restoreResults.every(x=>x.ok),imported表的:selectedTables.filter(t=>!!entries[`database/${t}.json`]),restored_files:restoreResults,warning:'跨账号迁移时必须保留原 APP_SECRET，才能解密 D1 中加密保存的 PHP 网盘密钥；如果更换 APP_SECRET，请在恢复后重新录入所有网盘密钥。'});
  }
  if(path==='/api/backup/list'&&method==='GET'){const ds=await driveRows(env,'backup');const out=[];for(const d of ds){try{const x=await callDrive(env,d,'backup-list');const body=await x.response.json() as any;out.push({drive_id:d.id,name:d.name,ok:body.ok,items:body.items||[]});}catch(e){out.push({drive_id:d.id,name:d.name,ok:false,error:String(e)});}}return json({ok:true,drives:out});}
  if(path==='/api/backup/download'&&method==='GET'){const id=url.searchParams.get('drive_id')||'',name=url.searchParams.get('name')||'';if(!/^BEIFEN[0-9]{12}\.zip$/.test(name))return err('INVALID_BACKUP_NAME');const d=(await driveRows(env,'backup')).find(x=>x.id===id);if(!d)return err('BACKUP_DRIVE_NOT_FOUND',404);try{const r=await callDrive(env,d,'backup-download',{},false,{name});if(!r.response.ok)return err('BACKUP_DOWNLOAD_FAILED',r.response.status);return new Response(await r.response.arrayBuffer(),{headers:{'content-type':'application/zip','content-disposition':`attachment; filename=\"${name}\"`,'cache-control':'no-store'}});}catch(e){return err('BACKUP_DOWNLOAD_FAILED',502,String(e));}}
+
+ // Sync status & trigger API
+ if(path==='/api/sync/status'&&method==='GET'){
+  const lastSync=await getSetting(env,'last_replica_sync_at','');
+  const lastBackup=await getSetting(env,'last_backup_run_at','');
+  const syncMinutes=Math.max(5,Number(await getSetting(env,'replica_sync_interval_minutes','60')));
+  const backupDays=Math.max(1,Number(await getSetting(env,'backup_interval_days','5')));
+  const needsSync=await getSetting(env,'needs_replica_sync','0');
+  const dataDrives=await driveRows(env,'data');
+  const replicaDrives=await driveRows(env,'replica');
+  const backupDrives=await driveRows(env,'backup');
+  return json({
+   ok:true,
+   last_replica_sync_at:lastSync,
+   last_backup_run_at:lastBackup,
+   replica_sync_interval_minutes:syncMinutes,
+   backup_interval_days:backupDays,
+   needs_replica_sync:needsSync==='1',
+   data_drive_count:dataDrives.length,
+   replica_drive_count:replicaDrives.length,
+   backup_drive_count:backupDrives.length
+  });
+ }
+ if(path==='/api/sync/auto'&&method==='POST'){
+  let syncResult:any=null,backupResult:any=null;
+  const sources=await driveRows(env,'data'),replicas=await driveRows(env,'replica'),backups=await driveRows(env,'backup');
+  if(sources.length&&replicas.length){
+   try{syncResult=await performSync(env,sources[0],replicas,false,false);await setSetting(env,'last_replica_sync_at',now());await setSetting(env,'needs_replica_sync','0');}catch(e){syncResult={ok:false,error:String(e)};}
+  }
+  if(backups.length){
+   try{
+    const maxBytes=Math.max(1024*1024,Math.min(50*1024*1024,Number(env.MAX_BACKUP_BYTES||41943040)));
+    const archive=await createBackupArchive(env,maxBytes);
+    const name=`BEIFEN${new Date(Date.now()+8*3600000).toISOString().replace(/[-:TZ.]/g,'').slice(0,12)}.zip`;
+    const results=await deliverBackup(env,archive.zipped,name);
+    await env.DB.prepare('INSERT INTO backup_runs(created_at,status,filename,bytes,detail_json) VALUES(?,?,?,?,?)').bind(now(),results.every(x=>x.ok)?'success':'partial',name,archive.zipped.byteLength,JSON.stringify({automated:true,results,drive_manifest:archive.driveManifest,blob_bytes:archive.blobBytes})).run();
+    await setSetting(env,'last_backup_run_at',now());
+    backupResult={ok:results.every(x=>x.ok),filename:name,bytes:archive.zipped.byteLength,results};
+   }catch(e){backupResult={ok:false,error:String(e)};}
+  }
+  return json({ok:true,replica_sync:syncResult,system_backup:backupResult});
+ }
+
  if(path==='/api/sync/run'&&method==='POST'){
-  if(!await requireSettings(req,env))return err('SETTINGS_UNLOCK_REQUIRED',403);const b=await req.json().catch(()=>({}));const sources=await driveRows(env,'data'),replicas=await driveRows(env,'replica');const source=sources.find(x=>x.id===b.source_drive_id)||sources[0];if(!source||!replicas.length)return err('SYNC_DRIVE_MISSING',400);const targets=replicas.filter(x=>!Array.isArray(b.target_drive_ids)||b.target_drive_ids.includes(x.id));try{const result=await performSync(env,source,targets,b.confirm_empty_snapshot===true,b.confirm_shrink===true);await log(env,'replica.sync',result,result.results.every((x:any)=>x.ok)?'info':'error',requestId);return json({ok:result.results.length>0&&result.results.every((x:any)=>x.ok),...result});}catch(e){return err(String(e).includes('EMPTY_SNAPSHOT')?'EMPTY_SNAPSHOT_CONFIRMATION_REQUIRED':String(e).includes('SYNC_SHRINK_CONFIRMATION_REQUIRED')?'SYNC_SHRINK_CONFIRMATION_REQUIRED':'SYNC_FAILED',409,String(e));}
+  if(!await requireSettings(req,env))return err('SETTINGS_UNLOCK_REQUIRED',403);const b=await req.json().catch(()=>({}));const sources=await driveRows(env,'data'),replicas=await driveRows(env,'replica');const source=sources.find(x=>x.id===b.source_drive_id)||sources[0];if(!source||!replicas.length)return err('SYNC_DRIVE_MISSING',400);const targets=replicas.filter(x=>!Array.isArray(b.target_drive_ids)||b.target_drive_ids.includes(x.id));try{const result=await performSync(env,source,targets,b.confirm_empty_snapshot===true,b.confirm_shrink===true);await setSetting(env,'last_replica_sync_at',now());await setSetting(env,'needs_replica_sync','0');await log(env,'replica.sync',result,result.results.every((x:any)=>x.ok)?'info':'error',requestId);return json({ok:result.results.length>0&&result.results.every((x:any)=>x.ok),...result});}catch(e){return err(String(e).includes('EMPTY_SNAPSHOT')?'EMPTY_SNAPSHOT_CONFIRMATION_REQUIRED':String(e).includes('SYNC_SHRINK_CONFIRMATION_REQUIRED')?'SYNC_SHRINK_CONFIRMATION_REQUIRED':'SYNC_FAILED',409,String(e));}
  }
  return err('NOT_FOUND',404,`Unknown API route: ${path}`);
 }
 
+// Passive scheduler for virtual hosts & setups without cron jobs: runs on background traffic
+let lastPassiveRunTime = 0;
+async function passiveScheduler(env:Env){
+ const currentTime=Date.now();
+ if(currentTime-lastPassiveRunTime<60000)return; // throttle checks to at most once per minute
+ lastPassiveRunTime=currentTime;
+ try{
+  // 1. Replica Sync Check
+  const syncMinutes=Math.max(5,Number(await getSetting(env,'replica_sync_interval_minutes','60')));
+  const lastSync=await getSetting(env,'last_replica_sync_at','');
+  const needsSync=await getSetting(env,'needs_replica_sync','0');
+  const syncDue=needsSync==='1'||(currentTime-Date.parse(lastSync||'1970-01-01')>=syncMinutes*60000);
+  if(syncDue){
+   const sources=await driveRows(env,'data'),replicas=await driveRows(env,'replica');
+   if(sources.length&&replicas.length){
+    try{
+     const probe=await callDrive(env,sources[0],'sync-export',{},true);
+     const m=await probe.response.json() as any;
+     if(m.ok&&m.count>0){
+      const result=await performSync(env,sources[0],replicas,false,false);
+      await setSetting(env,'last_replica_sync_at',now());
+      await setSetting(env,'needs_replica_sync','0');
+      await log(env,'replica.passive_sync',result,result.results.every((x:any)=>x.ok)?'info':'warning');
+     }
+    }catch(e){
+     await log(env,'replica.passive_sync.failed',{error:String(e)},'error');
+    }
+   }
+  }
+
+  // 2. System Backup Check (Program D1 & Data blobs -> System Backup drive)
+  const interval=Math.max(1,Number(await getSetting(env,'backup_interval_days','5')));
+  const lastBackup=await getSetting(env,'last_backup_run_at','');
+  const backupDue=!lastBackup||(currentTime-Date.parse(lastBackup)>=interval*86400000);
+  if(backupDue){
+   const backupDrives=await driveRows(env,'backup');
+   if(backupDrives.length){
+    try{
+     const maxBytes=Math.max(1024*1024,Math.min(50*1024*1024,Number(env.MAX_BACKUP_BYTES||41943040)));
+     const archive=await createBackupArchive(env,maxBytes);
+     const name=`BEIFEN${new Date(Date.now()+8*3600000).toISOString().replace(/[-:TZ.]/g,'').slice(0,12)}.zip`;
+     const results=await deliverBackup(env,archive.zipped,name);
+     await env.DB.prepare('INSERT INTO backup_runs(created_at,status,filename,bytes,detail_json) VALUES(?,?,?,?,?)').bind(now(),results.every(x=>x.ok)?'success':'partial',name,archive.zipped.byteLength,JSON.stringify({automated:true,results,drive_manifest:archive.driveManifest,blob_bytes:archive.blobBytes})).run();
+     await setSetting(env,'last_backup_run_at',now());
+     await log(env,'backup.passive_cron',{name,bytes:archive.zipped.byteLength,results},results.every(x=>x.ok)?'info':'warning');
+    }catch(e){
+     await log(env,'backup.passive_cron.failed',{error:String(e)},'error');
+    }
+   }
+  }
+ }catch(e){
+  console.warn('PASSIVE_SCHEDULER_ERROR',e);
+ }
+}
+
 async function cron(env:Env){
  if(!env.DB)return;
- const interval=Math.max(1,Number(await getSetting(env,'backup_interval_days','5')));const last=await env.DB.prepare("SELECT created_at FROM backup_runs WHERE status='success' ORDER BY id DESC LIMIT 1").first<any>();const due=!last||Date.now()-Date.parse(last.created_at)>interval*86400000;
- if(due){const backupDrives=await driveRows(env,'backup');if(backupDrives.length){try{const maxBytes=Math.max(1024*1024,Math.min(50*1024*1024,Number(env.MAX_BACKUP_BYTES||41943040)));const archive=await createBackupArchive(env,maxBytes);const name=`BEIFEN${new Date(Date.now()+8*3600000).toISOString().replace(/[-:TZ.]/g,'').slice(0,12)}.zip`;const results=await deliverBackup(env,archive.zipped,name);await env.DB.prepare('INSERT INTO backup_runs(created_at,status,filename,bytes,detail_json) VALUES(?,?,?,?,?)').bind(now(),results.every(x=>x.ok)?'success':'partial',name,archive.zipped.byteLength,JSON.stringify({automated:true,results,drive_manifest:archive.driveManifest,blob_bytes:archive.blobBytes})).run();await log(env,'backup.cron',{name,bytes:archive.zipped.byteLength,results},results.every(x=>x.ok)?'info':'warning');}catch(e){await log(env,'backup.cron.failed',{error:String(e)},'error');}}}
- const syncMinutes=Math.max(5,Number(await getSetting(env,'replica_sync_interval_minutes','60')));const lastSync=await getSetting(env,'last_replica_sync_at','');if(Date.now()-Date.parse(lastSync||'1970-01-01')>=syncMinutes*60000){const sources=await driveRows(env,'data'),replicas=await driveRows(env,'replica');if(sources.length&&replicas.length){try{const probe=await callDrive(env,sources[0],'sync-export',{},true);const m=await probe.response.json() as any;if(m.ok&&m.count>0){const result=await performSync(env,sources[0],replicas,false);await setSetting(env,'last_replica_sync_at',now());await log(env,'replica.cron',result,result.results.every((x:any)=>x.ok)?'info':'warning');}else{await log(env,'replica.cron.skipped',{reason:'源数据盘为空，自动任务不会以空快照覆盖备用盘'},'warning');}}catch(e){await log(env,'replica.cron.failed',{error:String(e)},'error');}}}
+ await passiveScheduler(env);
 }
 
 export default {
- async fetch(req:Request,env:Env,ctx:ExecutionContext){const url=new URL(req.url);if(url.pathname.startsWith('/api/')){try{return await api(req,env);}catch(e){console.error(e);if(env.DB)await log(env,'api.exception',{path:url.pathname,error:String(e)},'error').catch(()=>{});return err('INTERNAL_ERROR',500,'服务器处理请求失败，请检查 Worker 日志');}}return env.ASSETS.fetch(req);},
- async scheduled(_event:ScheduledController,env:Env,ctx:ExecutionContext){ctx.waitUntil(cron(env));}
+ async fetch(req:Request,env:Env,ctx:ExecutionContext){
+  const url=new URL(req.url);
+  if(url.pathname.startsWith('/api/')){
+   try{
+    if(env.DB)ctx.waitUntil(passiveScheduler(env));
+    return await api(req,env,ctx);
+   }catch(e){
+    console.error(e);
+    if(env.DB)await log(env,'api.exception',{path:url.pathname,error:String(e)},'error').catch(()=>{});
+    return err('INTERNAL_ERROR',500,'服务器处理请求失败，请检查 Worker 日志');
+   }
+  }
+  if(env.DB)ctx.waitUntil(passiveScheduler(env));
+  return env.ASSETS.fetch(req);
+ },
+ async scheduled(_event:ScheduledController,env:Env,ctx:ExecutionContext){
+  ctx.waitUntil(cron(env));
+ }
 };
