@@ -3,7 +3,17 @@ const dec = new TextDecoder();
 export const b64 = (buf:ArrayBuffer|Uint8Array) => btoa(String.fromCharCode(...new Uint8Array(buf instanceof Uint8Array ? buf : buf)));
 export const unb64 = (s:string) => Uint8Array.from(atob(s), c=>c.charCodeAt(0));
 export function randomToken(n=32){const a=new Uint8Array(n);crypto.getRandomValues(a);return [...a].map(x=>x.toString(16).padStart(2,'0')).join('');}
-export async function passwordHash(password:string,salt?:string){const s=salt?unb64(salt):crypto.getRandomValues(new Uint8Array(16));const key=await crypto.subtle.importKey('raw',enc.encode(password),'PBKDF2',false,['deriveBits']);const bits=await crypto.subtle.deriveBits({name:'PBKDF2',salt:s,iterations:310000,hash:'SHA-256'},key,256);return {salt:b64(s),hash:b64(bits)};}
+// Cloudflare Workers Web Crypto currently rejects PBKDF2 iteration counts above 100,000.
+// Keep this limit centralized so setup, login, and settings-password verification use
+// exactly the same Worker-compatible parameters. The browser-side vault derivation is
+// separate and may use a higher count because it runs in the user's browser.
+export const WORKER_PBKDF2_ITERATIONS = 100_000;
+export async function passwordHash(password:string,salt?:string){
+ const s=salt?unb64(salt):crypto.getRandomValues(new Uint8Array(16));
+ const key=await crypto.subtle.importKey('raw',enc.encode(password),'PBKDF2',false,['deriveBits']);
+ const bits=await crypto.subtle.deriveBits({name:'PBKDF2',salt:s,iterations:WORKER_PBKDF2_ITERATIONS,hash:'SHA-256'},key,256);
+ return {salt:b64(s),hash:b64(bits)};
+}
 export async function verifyPassword(password:string,salt:string,hash:string){const x=await passwordHash(password,salt);return timingSafe(x.hash,hash);}
 function timingSafe(a:string,b:string){if(a.length!==b.length)return false;let d=0;for(let i=0;i<a.length;i++)d|=a.charCodeAt(i)^b.charCodeAt(i);return d===0;}
 async function hmacKey(secret:string){return crypto.subtle.importKey('raw',enc.encode(secret),{name:'HMAC',hash:'SHA-256'},false,['sign','verify']);}

@@ -1,4 +1,4 @@
-# Personal Database · Cloudflare Worker v1.0.7
+# Personal Database · Cloudflare Worker v1.0.8
 
 Cloudflare Workers + D1 的个人分布式数据库控制中心。实际文件 blob 不存入 Worker 或 D1，而由独立 PHP 网盘 API v1 保存。该工程与配套 `Personal-Database-PHP-Drive-Full-v1.0.0` 的 `docs/API接口文档.md` 对接。
 
@@ -42,12 +42,12 @@ Cloudflare Workers + D1 的个人分布式数据库控制中心。实际文件 b
 - PHP 网盘的普通 API 密钥与同步密钥应不同；不要将密钥写入 URL。
 
 
-### v1.0.7 安装器与首次初始化
+### v1.0.8 安装器与首次初始化
 
 安装流程：部署 Worker → 绑定 D1（DB）→ 网页一键安装 → 直接填写两套管理员凭据（无需 Access）→ 自动登录。两套密码至少 6 位且不能相同；用户名至少 3 位且不能相同。首次创建接口不检查 Cloudflare Access 请求头；管理员创建成功后接口自动关闭。
 
 系统会自动生成独立的运行密钥并存入 D1 `app_settings`，不要求添加环境变量或 Secrets。由于密钥与业务数据位于同一 D1，D1 管理权限和备份必须严格保护；D1 泄露时不能视为密钥仍然隔离。网盘 API 地址和 API 密钥在进入系统后通过“系统设置”配置。
 
-### v1.0.7 安装器说明
+### v1.0.8 安装器说明
 
 Cloudflare 系统表 `_cf_KV` 会被识别并保留。若数据库预检仍发现其他未知表或结构问题，安装页提供「强制安装」按钮：它只跳过预检拦截并尝试执行迁移，不会清空或删除未知表；同名表结构确实冲突时仍会返回失败详情。

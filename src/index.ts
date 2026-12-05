@@ -122,7 +122,7 @@ async function api(req:Request,env:Env):Promise<Response>{
  if(path==='/api/installation/status'&&method==='GET'){
   const state=await inspectInstallation(env);const secrets_ready=state.migrations_applied;
   const stage=!state.db_bound?'bind_database':state.migrations_applied?(state.initialized?'login':'create_admin'):(state.installable?'apply_migrations':'install_blocked');
-  return json({ok:true,service:'personal-database-worker',version:'1.0.7',...state,secrets_ready,secrets_managed_automatically:true,stage});
+  return json({ok:true,service:'personal-database-worker',version:'1.0.8',...state,secrets_ready,secrets_managed_automatically:true,stage});
  }
  if(path==='/api/installation/install'&&method==='POST'){
   if(!env.DB)return err('DATABASE_NOT_BOUND',503,'请先绑定 D1 数据库。');
@@ -141,7 +141,7 @@ async function api(req:Request,env:Env):Promise<Response>{
    return json({ok:false,error:'D1_AUTO_INSTALL_FAILED',message:String(e).includes('INSTALL_ALREADY_RUNNING')?'已有安装任务正在运行，请等待后重新检测。':'数据库初始化未全部完成；已保留成功步骤，修复原因后可安全重试。',detail:String(e),state:after},500);
   }
  }
- if(path==='/api/health')return json({ok:true,service:'personal-database-worker',version:'1.0.7',time:now(),database_bound:!!env.DB});
+ if(path==='/api/health')return json({ok:true,service:'personal-database-worker',version:'1.0.8',time:now(),database_bound:!!env.DB});
  if(!env.DB)return err('DATABASE_NOT_BOUND',503,'D1 尚未绑定。请按照安装向导绑定 D1 数据库后刷新页面。');
  if(path==='/api/setup'&&method==='POST'){
   // 首次管理员注册公开开放；通过 app_users(id=1) 主键确保并发请求只能有一个注册成功。创建后接口永久关闭。
