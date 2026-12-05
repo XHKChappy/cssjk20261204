@@ -1,10 +1,10 @@
-# Personal Database · Cloudflare Worker v1.0.6
+# Personal Database · Cloudflare Worker v1.0.7
 
 Cloudflare Workers + D1 的个人分布式数据库控制中心。实际文件 blob 不存入 Worker 或 D1，而由独立 PHP 网盘 API v1 保存。该工程与配套 `Personal-Database-PHP-Drive-Full-v1.0.0` 的 `docs/API接口文档.md` 对接。
 
 ## 本版本已实现
 
-- 单管理员登录；首次管理员创建接口由 Cloudflare Access 保护；独立的设置二次验证用户名和密码；两套密码至少 6 位且必须不同；按 IP 哈希的 15 分钟登录失败次数限制。
+- 单管理员登录；首次管理员创建采用公开的一次性注册；独立的设置二次验证用户名和密码；两套密码至少 6 位且必须不同；按 IP 哈希的 15 分钟登录失败次数限制。
 - D1 中央索引：文件、文章、文件夹、文件夹迁移记录、全局 ID 注册表、网盘配置、操作日志、备份任务。
 - 通过 D1 `id_registry` 在文件与文章间统一防重；32 位全局唯一 ID：`前缀 + 上海时间 YYYYMMDDHHmm + 5 位文件夹编码 + 14 位随机字符`；文章统一前缀 `A`。
 - 浏览器 Web Crypto：文件上传前 AES-GCM 加密；标签、摘要、引用片段、自定义字段、文章正文在浏览器端加密；Worker/D1/PHP 不持有浏览器私密索引口令。
@@ -20,7 +20,7 @@ Cloudflare Workers + D1 的个人分布式数据库控制中心。实际文件 b
 
 ## 部署后安装向导（新增）
 
-初次部署时 `wrangler.toml` 不包含 D1 绑定，允许先将 Worker 和静态界面成功部署。访问 Worker 后会自动检测安装状态：先由账户所有者在 Cloudflare Dashboard 绑定 D1（变量名 `DB`），随后直接在网页点击「一键安装数据库」。Worker 通过 D1 binding 的 `exec()` 自动执行内置 0001–0006 迁移，创建 12 张业务表、索引、默认设置及迁移记录；不需要复制 SQL、不需要打开 D1 Console，也不需要运行 Wrangler 迁移命令。安装器识别本项目表结构，不依据 D1 存储占用量判断空库。对于本项目上次中断留下的部分表，会逐条恢复迁移；遇到未知表或无法安全补齐的字段则停止并展示诊断。之后由 Cloudflare Access 保护的初始化页面创建两套管理员凭据，成功后自动登录；不需要配置 BOOTSTRAP_TOKEN、SESSION_SECRET 或 APP_SECRET。
+初次部署时 `wrangler.toml` 不包含 D1 绑定，允许先将 Worker 和静态界面成功部署。访问 Worker 后会自动检测安装状态：先由账户所有者在 Cloudflare Dashboard 绑定 D1（变量名 `DB`），随后直接在网页点击「一键安装数据库」。Worker 通过 D1 binding 的 `exec()` 自动执行内置 0001–0006 迁移，创建 12 张业务表、索引、默认设置及迁移记录；不需要复制 SQL、不需要打开 D1 Console，也不需要运行 Wrangler 迁移命令。安装器识别本项目表结构，不依据 D1 存储占用量判断空库。对于本项目上次中断留下的部分表，会逐条恢复迁移；遇到未知表或无法安全补齐的字段则停止并展示诊断。之后直接在公开初始化页面创建两套管理员凭据，成功后自动登录；不需要配置 BOOTSTRAP_TOKEN、SESSION_SECRET 或 APP_SECRET。
 
 详见 [`docs/安装部署教程.md`](docs/安装部署教程.md)。`docs/D1_INITIAL_SETUP.sql` 仅保留作人工故障恢复参考，不属于正常安装流程。
 
@@ -36,18 +36,18 @@ Cloudflare Workers + D1 的个人分布式数据库控制中心。实际文件 b
 
 ## 安全提醒
 
-- 首次管理员创建 API 必须通过 Cloudflare Access；建议为整个网站域名建立 Access 应用，仅允许自己的邮箱，并关闭 workers.dev 与 Preview URLs，防止绕过 Access。
+- 首次管理员创建 API 不要求 Cloudflare Access，采用公开的一次性注册。管理员创建后注册接口自动关闭；但在创建前，任何能访问网站的人都可能抢先注册。请部署并安装数据库后立即完成注册。
 - 为免去手动添加 Worker Secrets，系统自动生成会话签名密钥与网盘 API 密钥加密密钥，并保存在 D1 的 `app_settings` 表中。**这降低了部署复杂度，但不等同于 Worker Secret：拥有 D1 读取权限的人也可能取得这些密钥。请严格限制 D1 权限并保护备份。** 如需更高等级的密钥隔离，可在后续将其迁移到 Worker Secrets。
 - 浏览器私密索引口令一旦遗失，标签、摘要、文章正文等密文无法恢复。建议使用密码管理器备份。
 - PHP 网盘的普通 API 密钥与同步密钥应不同；不要将密钥写入 URL。
 
 
-### v1.0.6 安装器与首次初始化
+### v1.0.7 安装器与首次初始化
 
-安装流程：部署 Worker → 绑定 D1（DB）→ 网页一键安装 → Cloudflare Access 保护站点 → 填写两套管理员凭据 → 自动登录。两套密码至少 6 位且不能相同；用户名至少 3 位且不能相同。首次创建接口要求请求携带 Cloudflare Access 注入的 `Cf-Access-Jwt-Assertion`。请把 Access 应用覆盖整个自定义域名，并关闭 workers.dev/Preview URLs。
+安装流程：部署 Worker → 绑定 D1（DB）→ 网页一键安装 → 直接填写两套管理员凭据（无需 Access）→ 自动登录。两套密码至少 6 位且不能相同；用户名至少 3 位且不能相同。首次创建接口不检查 Cloudflare Access 请求头；管理员创建成功后接口自动关闭。
 
 系统会自动生成独立的运行密钥并存入 D1 `app_settings`，不要求添加环境变量或 Secrets。由于密钥与业务数据位于同一 D1，D1 管理权限和备份必须严格保护；D1 泄露时不能视为密钥仍然隔离。网盘 API 地址和 API 密钥在进入系统后通过“系统设置”配置。
 
-### v1.0.6 安装器说明
+### v1.0.7 安装器说明
 
 Cloudflare 系统表 `_cf_KV` 会被识别并保留。若数据库预检仍发现其他未知表或结构问题，安装页提供「强制安装」按钮：它只跳过预检拦截并尝试执行迁移，不会清空或删除未知表；同名表结构确实冲突时仍会返回失败详情。

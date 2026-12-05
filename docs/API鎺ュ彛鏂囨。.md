@@ -1,13 +1,13 @@
 # Worker API v1
 
-除安装状态/安装、`/api/health`、`/api/setup`、`/api/login`、`/api/session` 外，所有 `/api/*` 均要求有效登录 Cookie。首次管理员初始化接口还要求整个网站域名由 Cloudflare Access 保护，并且必须存在 `Cf-Access-Jwt-Assertion` 请求头。设置敏感写入还要求 `X-Settings-Token`。
+除安装状态/安装、`/api/health`、`/api/setup`、`/api/login`、`/api/session` 外，所有 `/api/*` 均要求有效登录 Cookie。首次管理员初始化接口为公开的一次性注册；数据库中管理员创建后即关闭。设置敏感写入还要求 `X-Settings-Token`。
 
 | 路径 | 方法 | 权限 | 说明 |
 |---|---|---|---|
 | `/api/installation/status` | GET | 公开 | 检查 D1 绑定、迁移和首次初始化状态（运行密钥自动生成） |
 | `/api/installation/install` | POST | 公开、需同源请求 | Worker 服务端自动执行内置 D1 迁移；允许恢复本项目部分初始化状态；默认模式按预检执行；`force:true` 跳过预检拦截并尝试迁移（不删除未知表），已安装时幂等返回 |
 | `/api/health` | GET | 公开 | Worker 进程健康 |
-| `/api/setup` | POST | 一次性初始化（Access 保护） | `username, password, settings_username, settings_password`；必须通过 Cloudflare Access，服务端要求 `Cf-Access-Jwt-Assertion` 请求头 |
+| `/api/setup` | POST | 公开的一次性初始化（首个管理员创建后关闭） | `username, password, settings_username, settings_password`；无需 Cloudflare Access |
 | `/api/login` | POST | 公开 | 登录并设置 HttpOnly Cookie；同一 IP 哈希 15 分钟最多 10 次失败尝试 |
 | `/api/logout` | POST | 登录 | 退出 |
 | `/api/session` | GET | 公开 | 初始化/登录状态 |

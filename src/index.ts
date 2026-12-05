@@ -122,7 +122,7 @@ async function api(req:Request,env:Env):Promise<Response>{
  if(path==='/api/installation/status'&&method==='GET'){
   const state=await inspectInstallation(env);const secrets_ready=state.migrations_applied;
   const stage=!state.db_bound?'bind_database':state.migrations_applied?(state.initialized?'login':'create_admin'):(state.installable?'apply_migrations':'install_blocked');
-  return json({ok:true,service:'personal-database-worker',version:'1.0.6',...state,secrets_ready,secrets_managed_automatically:true,stage});
+  return json({ok:true,service:'personal-database-worker',version:'1.0.7',...state,secrets_ready,secrets_managed_automatically:true,stage});
  }
  if(path==='/api/installation/install'&&method==='POST'){
   if(!env.DB)return err('DATABASE_NOT_BOUND',503,'请先绑定 D1 数据库。');
@@ -141,11 +141,10 @@ async function api(req:Request,env:Env):Promise<Response>{
    return json({ok:false,error:'D1_AUTO_INSTALL_FAILED',message:String(e).includes('INSTALL_ALREADY_RUNNING')?'已有安装任务正在运行，请等待后重新检测。':'数据库初始化未全部完成；已保留成功步骤，修复原因后可安全重试。',detail:String(e),state:after},500);
   }
  }
- if(path==='/api/health')return json({ok:true,service:'personal-database-worker',version:'1.0.6',time:now(),database_bound:!!env.DB});
+ if(path==='/api/health')return json({ok:true,service:'personal-database-worker',version:'1.0.7',time:now(),database_bound:!!env.DB});
  if(!env.DB)return err('DATABASE_NOT_BOUND',503,'D1 尚未绑定。请按照安装向导绑定 D1 数据库后刷新页面。');
  if(path==='/api/setup'&&method==='POST'){
-  // Protect this exact endpoint with a Cloudflare Access application/policy. The edge validates the JWT and injects this assertion.
-  if(!req.headers.get('cf-access-jwt-assertion'))return err('CLOUDFLARE_ACCESS_REQUIRED',403,'首次管理员创建接口必须通过 Cloudflare Access。请使用已授权的 Access 邮箱访问，并确认 workers.dev 公开入口已关闭。');
+  // 首次管理员注册公开开放；通过 app_users(id=1) 主键确保并发请求只能有一个注册成功。创建后接口永久关闭。
   const origin=req.headers.get('origin');if(origin&&origin!==url.origin)return err('SETUP_ORIGIN_FORBIDDEN',403,'初始化请求必须来自当前网站。');
   const b=await req.json().catch(()=>null);if(!b||!b.username||!b.password||!b.settings_username||!b.settings_password)return err('INVALID_SETUP',400,'请完整填写两套管理员账号和密码。');
   const exists=await env.DB.prepare('SELECT id FROM app_users WHERE id=1').first();if(exists)return err('ALREADY_INITIALIZED',409,'管理员账户已经创建，请直接登录。');
